@@ -1,6 +1,6 @@
 {
   "name": "agy-diff",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -16,7 +16,7 @@
   "engines": {
     "node": ">=20"
   },
-  "description": "3-scope Shiki diff viewer, Tree-sitter AST symbol navigator & one-click external IDE jumper for Antigravity (VS Code, Cursor, Windsurf, Zed, JetBrains IDEs, Sublime & custom editors).",
+  "description": "3-scope Shiki diff viewer, Turn Rewind time-machine, Tree-sitter AST call-impact analyzer & one-click external IDE jumper for Google Antigravity.",
   "keywords": [
     "antigravity",
     "antigravity-plugin",

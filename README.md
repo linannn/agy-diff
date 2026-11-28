@@ -4,7 +4,7 @@
 
 # Agy Diff
 
-**3-Scope Shiki Diff Viewer, Tree-sitter AST Navigator & One-Click External IDE Jumper for Google Antigravity**
+**3-Scope Shiki Diff Viewer, Turn Rewind Time-Machine, Tree-sitter AST Call-Impact Analyzer & One-Click External IDE Jumper for Google Antigravity**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#supported-editors--cross-platform-support)
@@ -24,7 +24,12 @@ When working with AI coding agents in **Antigravity**, reviewing what just chang
 
 - **3 Change Scopes**: Instantly switch between **Current Turn (`本轮改动`)** (exact edits from the agent's latest or any past turn), **This Session (`本次对话`)** (all files edited in this conversation—including already-committed changes), and **Git Changes (`Git 变更`)** (full working-tree & staged diff).
 - **VS Code-Grade Dual-Theme Syntax Highlighting**: Powered by **Shiki** (TextMate engine, `github-light-default` & `github-dark-default`) across **19 languages**, auto-synced with Antigravity's light/dark theme. Old (`-`) and new (`+`) sides are highlighted independently so unclosed multi-line comments or template strings never bleed across diff lines.
-- **Inline Tree-sitter AST Method Headers**: Extracts changed functions, methods, constructors, decorators, React `memo`/`forwardRef` components, class arrow fields, and Go generic receivers across **8 WASM grammars** and places them inline on each diff hunk header—plus automatic **inline method dividers** when a single hunk spans adjacent functions.
+- **Inline Tree-sitter AST Method Headers & Call-Impact Analysis**:
+  - Extracts changed functions, methods, constructors, decorators, React `memo`/`forwardRef` components, class arrow fields, and Go generic receivers across **8 WASM grammars** and places them inline on each diff hunk header—plus automatic **inline method dividers** when a single hunk spans adjacent functions.
+  - Click **`影响` (Impact)** on any changed function to inspect **who calls it across the workspace**: powered by `git grep` + Tree-sitter AST filtering (eliminating comment/string false positives), resolving each caller's enclosing method, separating business vs. test coverage, jumping directly to any caller in your IDE, or attaching the impact checklist straight to Agy to add missing tests.
+- **Turn Rewind Time-Machine (1-Click Undo Safety Net)**:
+  - A `PreToolUse` hook captures deduplicated, content-addressed pre-edit snapshots right before Agent mutations (with safe exact reverse-patch fallback for older turns and Git `HEAD` restore for working-tree files).
+  - Rewind an **entire Agent turn** or any **single file** with inline confirmation, automatic pre-rewind Undo backups (`撤销回滚`), and one-click `告知 Agy` attachment to ask the agent to try a different approach.
 - **One-Click Jump, Native IDE Diff & Agy Integration**:
   - Click any line number or inline `ƒ method()` header to jump directly to `file:line:col` in your editor.
   - Launch native side-by-side diffs (`code --diff`, `cursor --diff`, `idea diff`, `zed --diff`, etc.) including new, renamed, and deleted files.
@@ -36,9 +41,11 @@ When working with AI coding agents in **Antigravity**, reviewing what just chang
 ## Screenshots
 
 <p align="center">
-  <img src="./assets/screenshots/diff-dark.png" width="340" alt="Single-line file headers, Shiki diff & inline Tree-sitter method dividers" />
-  &nbsp;&nbsp;
-  <img src="./assets/screenshots/settings-dark.png" width="340" alt="Compact progressive-disclosure settings panel & 12 built-in editors" />
+  <img src="./assets/screenshots/diff-dark.png" width="265" alt="Single-line file headers, Shiki diff & inline Tree-sitter method dividers" />
+  &nbsp;
+  <img src="./assets/screenshots/impact-en.png" width="265" alt="English UI with inline Tree-sitter AST call-impact drawer & test coverage badge" />
+  &nbsp;
+  <img src="./assets/screenshots/settings-dark.png" width="265" alt="Compact progressive-disclosure settings panel & 12 built-in editors" />
 </p>
 
 ---
@@ -87,9 +94,9 @@ Agy Diff automatically detects installed and currently running editors on your m
 | **Sublime Text** (`subl`) | `path:line:col` | — | ✅ | ✅ | ✅ |
 | **Custom IDE Template** (Neovide, Emacs, etc.) | `{{filename}} {{line}} {{column}}` | `{{oldFile}} {{newFile}}` | ✅ | ✅ | ✅ |
 
-> **JetBrains multi-project note**: When a JetBrains IDE is detected, Settings offers a 3-way strategy (`Auto` / `Always pass project` / `File only`) to prevent opening unwanted new windows or LightEdit mode.
+> **JetBrains multi-project note**: When a JetBrains IDE is detected, Settings offers a 3-way strategy (`Auto` / `Always` / `File only`) to prevent opening unwanted new windows or LightEdit mode.
 >
-> **UI Language**: The sidecar panel UI currently displays Simplified Chinese labels (`本轮改动` / `本次对话` / `Git 变更`); contributions adding English / i18n toggles are very welcome!
+> **Bilingual UI (English & Chinese)**: Automatically adapts to your browser/system locale (`Auto` / `English` / `中文`) with instant live switching inside Settings.
 
 ---
 

@@ -1,3 +1,5 @@
+import { createTranslator, resolveUiLang } from './i18n.js';
+
 (() => {
   const POLL_ACTIVE_MS = 2500;
   const POLL_HIDDEN_MS = 15000;
@@ -27,6 +29,7 @@
 
   let mounted = false;
   let loadSeq = 0;
+  let cacheGen = 0;
   let toastTimer = null;
   let filterDebounceTimer = null;
   let imeComposing = false;
@@ -55,6 +58,7 @@
     savedIde: '',
     mode: 'cli',
     jetbrainsProjectArg: 'auto',
+    uiLang: 'auto', // 'auto' | 'zh' | 'en'
     autoRefresh: true,
     scope: 'auto', // 'auto' | 'turn' | 'session' | 'git'
     selectedTurn: null,
@@ -74,6 +78,10 @@
     fileDiffCache: new Map(), // `${scope}:${turn}:${relPath}` -> diff payload
     toast: null,
     commentTarget: null, // { rowKey, absPath, relPath, line, label, codeLine }
+    rewindConfirm: null, // { scope, turnNumber, relPath, fileName, absPath, fileCount, hasExactSnapshot }
+    rewindBusy: false,
+    openImpacts: new Set(), // impactKey -> open drawer
+    impactCache: new Map(), // impactKey -> { loading, error, data, showImports }
   };
 
   function esc(s) {
@@ -86,8 +94,43 @@
     }[c]));
   }
 
+  function activeLang() {
+    const pref = state.showSettings && state.settingsDraft ? state.settingsDraft.uiLang : state.uiLang;
+    return resolveUiLang(pref || 'auto');
+  }
+
+  function t(key, vars) {
+    return createTranslator(activeLang())(key, vars);
+  }
+
+  function syncDocLang() {
+    const lang = activeLang();
+    const attr = lang === 'zh' ? 'zh-CN' : 'en';
+    if (document.documentElement.lang !== attr) {
+      document.documentElement.lang = attr;
+    }
+    const filterInput = document.getElementById('filter-input');
+    if (filterInput) {
+      const ph = t('filterPlaceholder');
+      if (filterInput.placeholder !== ph) filterInput.placeholder = ph;
+    }
+  }
+
   function uriToPath(uri) {
-    const raw = String(uri || '').replace(/^file:\/\//, '');
+    const str = String(uri || '');
+    if (str.startsWith('file://')) {
+      try {
+        const u = new URL(str);
+        const decodedPath = decodeURIComponent(u.pathname || '');
+        if (u.hostname && u.hostname.toLowerCase() !== 'localhost') {
+          return `//${u.hostname}${decodedPath}`;
+        }
+        return /^\/[A-Za-z]:\//.test(decodedPath) ? decodedPath.slice(1) : decodedPath;
+      } catch {
+        // fallback below
+      }
+    }
+    const raw = str.replace(/^file:\/\//, '');
     try {
       const decoded = decodeURIComponent(raw);
       return /^\/[A-Za-z]:\//.test(decoded) ? decoded.slice(1) : decoded;
@@ -98,9 +141,21 @@
 
   function pathToFileUri(absPath) {
     const posix = String(absPath || '').replace(/\\/g, '/');
+    // Handle Windows UNC paths (`//server/share/...` -> `file://server/share/...`) cleanly
+    if (posix.startsWith('//') && !posix.startsWith('///')) {
+      const encodedUnc = encodeURIComponent(posix.slice(2)).replace(/%2F/g, '/').replace(/%3A/gi, ':');
+      return `file://${encodedUnc}`;
+    }
     const prefixed = /^[A-Za-z]:\//.test(posix) ? `/${posix}` : posix;
     const encoded = encodeURIComponent(prefixed).replace(/%2F/g, '/').replace(/%3A/gi, ':');
     return `file://${encoded}`;
+  }
+
+  function joinWorkspacePath(ws, rel) {
+    const cleanWs = String(ws || '').replace(/[\\/]+$/, '');
+    const cleanRel = String(rel || '').replace(/^[\\/]+/, '');
+    if (!cleanWs) return cleanRel;
+    return `${cleanWs}/${cleanRel}`;
   }
 
   function showFatalOrToast(prefix, errLike) {
@@ -218,17 +273,30 @@
       host.innerHTML = '';
       return;
     }
+    const actions = Array.isArray(state.toast.actions) ? state.toast.actions : [];
+    const actionsHtml = actions.length
+      ? `<div class="toast-actions">${actions.map((a, idx) => `<button class="toast-action-btn ${a.primary ? 'primary' : ''}" data-toast-action="${idx}">${esc(a.label)}</button>`).join('')}</div>`
+      : '';
     host.innerHTML = `<div class="toast ${state.toast.ok ? 'ok' : 'err'}">
       <div class="toast-body">
         <div>${esc(state.toast.text)}</div>
         ${state.toast.cmd ? `<code title="${esc(state.toast.cmd)}">${esc(state.toast.cmd)}</code>` : ''}
+        ${actionsHtml}
       </div>
-      <button class="toast-close" id="btn-toast-close" title="关闭提示">×</button>
+      <button class="toast-close" id="btn-toast-close" title="${esc(t('closeTip'))}">×</button>
     </div>`;
     host.querySelector('#btn-toast-close')?.addEventListener('click', () => {
       clearTimeout(toastTimer);
       state.toast = null;
       renderToast();
+      if (state.data?.rewindInfo?.lastUndo) renderFiles();
+    });
+    host.querySelectorAll('[data-toast-action]').forEach((btnEl) => {
+      btnEl.addEventListener('click', () => {
+        const idx = Number(btnEl.getAttribute('data-toast-action'));
+        const action = actions[idx];
+        if (action && typeof action.onClick === 'function') action.onClick();
+      });
     });
   }
 
@@ -240,6 +308,7 @@
       toastTimer = setTimeout(() => {
         state.toast = null;
         renderToast();
+        if (state.data?.rewindInfo?.lastUndo) renderFiles();
       }, autoHideMs);
     }
   }
@@ -264,6 +333,8 @@
       && !state.showSettings
       && !state.showWsEditor
       && !state.commentTarget
+      && !state.rewindConfirm
+      && !state.rewindBusy
       && !imeComposing
       && !isUserTyping()
       && !hasActiveSelection();
@@ -284,10 +355,11 @@
     state.settingsDraft = {
       defaultMode: prefs.defaultMode || state.mode || 'cli',
       jetbrainsProjectArg: prefs.jetbrainsProjectArg || state.jetbrainsProjectArg || 'auto',
+      uiLang: prefs.uiLang || state.uiLang || 'auto',
       customCliPaths: cliPaths,
       customIde: {
         enabled: Boolean(prefs.customIde?.enabled),
-        name: prefs.customIde?.name || '自定义 IDE',
+        name: prefs.customIde?.name || t('customIdeDefaultName'),
         jumpCmd: prefs.customIde?.jumpCmd || '',
         diffCmd: prefs.customIde?.diffCmd || '',
       },
@@ -334,6 +406,7 @@
   async function fetchSingleFileDiff(scope, relPath, { full = false, oldPath = '' } = {}) {
     if (!state.workspace || !relPath) return;
     const reqWorkspace = state.workspace;
+    const reqGen = cacheGen;
     const turnNum = scope === 'turn' ? activeTurnNumber() : null;
     const key = `${scope}:${scope === 'turn' ? String(turnNum || 'latest') : '0'}:${relPath}`;
     const convId = window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || '';
@@ -362,12 +435,11 @@
         ...(full ? { full: '1' } : {}),
       });
       const res = await apiGet(`/api/file-diff?${qs.toString()}`);
-      // Drop stale response if user switched workspaces while request was in flight
-      if (state.workspace !== reqWorkspace) return;
+      if (state.workspace !== reqWorkspace || reqGen !== cacheGen) return;
       state.fileDiffCache.set(key, {
         loading: false,
         loadingFull: false,
-        error: res.ok ? '' : (res.error || '加载失败'),
+        error: res.ok ? '' : (res.error || t('loadFailed')),
         hunks: res.hunks || [],
         truncated: Boolean(res.truncated),
         omittedLines: res.omittedLines || 0,
@@ -375,12 +447,12 @@
         reason: res.reason || '',
       });
     } catch (err) {
-      if (state.workspace !== reqWorkspace) return;
+      if (state.workspace !== reqWorkspace || reqGen !== cacheGen) return;
       state.fileDiffCache.set(key, {
         ...(prevEntry || {}),
         loading: false,
         loadingFull: false,
-        error: err?.message || '加载失败',
+        error: err?.message || t('loadFailed'),
         hunks: prevEntry?.hunks || [],
       });
     }
@@ -449,6 +521,7 @@
       if (res.prefs) {
         state.mode = res.prefs.defaultMode || 'cli';
         state.jetbrainsProjectArg = res.prefs.jetbrainsProjectArg || 'auto';
+        state.uiLang = res.prefs.uiLang || 'auto';
         state.autoRefresh = res.prefs.autoRefresh !== false;
       }
       if (!state.selectedIde || prevWorkspace !== state.workspace) {
@@ -461,7 +534,11 @@
         || prevTurnEtag !== res.turnView?.etag;
 
       if (needCacheReset) {
+        cacheGen++;
         state.fileDiffCache.clear();
+        state.impactCache.clear();
+        state.openImpacts.clear();
+        state.rewindConfirm = null;
         if (prevWorkspace !== state.workspace) {
           state.selectedTurn = null;
           state.collapsedByUser.clear();
@@ -483,7 +560,7 @@
     } catch (err) {
       if (seq !== loadSeq) return;
       state.loading = false;
-      showToast({ ok: false, text: `刷新失败: ${err?.message || err}`, cmd: '' });
+      showToast({ ok: false, text: t('toastRefreshFailed', { err: err?.message || err }), cmd: '' });
       render();
     }
   }
@@ -503,7 +580,7 @@
 
   async function triggerJump(file, line, label) {
     const ide = state.selectedIde || 'vscode';
-    showToast({ ok: true, text: `正在跳转到 ${ide.toUpperCase()} (${label})…`, cmd: '' });
+    showToast({ ok: true, text: t('toastJumping', { ide: ide.toUpperCase(), label }), cmd: '' });
     try {
       const res = await apiPost('/api/jump', {
         ide,
@@ -516,20 +593,20 @@
       });
       if (res.ok) {
         showToast(
-          { ok: true, text: `已跳转到 ${res.ideName} → L${res.line}`, cmd: res.command || '' },
+          { ok: true, text: t('toastJumped', { ide: res.ideName, line: res.line }), cmd: res.command || '' },
           { autoHideMs: 4000 },
         );
       } else {
-        showToast({ ok: false, text: `跳转失败: ${res.error || '未知错误'}`, cmd: res.command || '' });
+        showToast({ ok: false, text: t('toastJumpFailed', { err: res.error || t('unknownErr') }), cmd: res.command || '' });
       }
     } catch (err) {
-      showToast({ ok: false, text: `跳转异常: ${err?.message || err}`, cmd: '' });
+      showToast({ ok: false, text: t('toastJumpErr', { err: err?.message || err }), cmd: '' });
     }
   }
 
   async function triggerIdeDiff(relPath, oldPath = '') {
     const ide = state.selectedIde || 'vscode';
-    showToast({ ok: true, text: `正在打开 ${ide.toUpperCase()} 原生对比 (${relPath})…`, cmd: '' });
+    showToast({ ok: true, text: t('toastDiffOpening', { ide: ide.toUpperCase(), path: relPath }), cmd: '' });
     try {
       const res = await apiPost('/api/open-diff', {
         ide,
@@ -539,14 +616,14 @@
       });
       if (res.ok) {
         showToast(
-          { ok: true, text: `已在 ${res.ideName} 打开原生对比`, cmd: res.command || '' },
+          { ok: true, text: t('toastDiffOpened', { ide: res.ideName }), cmd: res.command || '' },
           { autoHideMs: 4500 },
         );
       } else {
-        showToast({ ok: false, text: `打开原生对比失败: ${res.error || '未知错误'}`, cmd: res.command || '' });
+        showToast({ ok: false, text: t('toastDiffFailed', { err: res.error || t('unknownErr') }), cmd: res.command || '' });
       }
     } catch (err) {
-      showToast({ ok: false, text: `调用异常: ${err?.message || err}`, cmd: '' });
+      showToast({ ok: false, text: t('toastCallErr', { err: err?.message || err }), cmd: '' });
     }
   }
 
@@ -554,12 +631,12 @@
     if (window.sidecar?.ui?.toggleAuxPane) {
       window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: pathToFileUri(absPath) });
       showToast(
-        { ok: true, text: '已在 Agy 侧边栏打开内置文件预览', cmd: absPath },
+        { ok: true, text: t('toastAgyPreviewOk'), cmd: absPath },
         { autoHideMs: 3000 },
       );
     } else {
       showToast(
-        { ok: false, text: '当前独立预览环境不支持 Agy 内置预览，请在 Agy 侧边栏中使用', cmd: '' },
+        { ok: false, text: t('toastAgyPreviewUnavail'), cmd: '' },
         { autoHideMs: 3500 },
       );
     }
@@ -582,19 +659,229 @@
       showToast(
         {
           ok: true,
-          text: `已附加批注到下一条 Agy 消息 (${target.relPath}:L${target.line})`,
+          text: t('toastCommentAttached', { path: target.relPath, line: target.line }),
           cmd: text.trim(),
         },
         { autoHideMs: 4500 },
       );
     } else if (window.sidecar?.agent?.sendMessage) {
-      window.sidecar.agent.sendMessage(`关于 \`${target.relPath}:${target.line}\` (${target.label}):\n${text.trim()}`);
-      showToast({ ok: true, text: '已发送批注到当前对话', cmd: '' }, { autoHideMs: 3500 });
+      window.sidecar.agent.sendMessage(t('promptCommentFallback', {
+        path: target.relPath,
+        line: target.line,
+        label: target.label,
+        text: text.trim(),
+      }));
+      showToast({ ok: true, text: t('toastCommentSent'), cmd: '' }, { autoHideMs: 3500 });
     } else {
-      showToast({ ok: false, text: '当前独立预览环境无宿主对话，请在 Agy 侧边栏内使用批注功能', cmd: '' });
+      showToast({ ok: false, text: t('toastCommentUnavail'), cmd: '' });
     }
     state.commentTarget = null;
     renderFiles();
+  }
+
+  function makeImpactKey(relPath, symName, line) {
+    return `${relPath}::${symName}::${line || 0}`;
+  }
+
+  async function toggleImpactDrawer({ drawerId, relPath, symbolName, className = '', kind = '', line = 0 }) {
+    if (!relPath || !symbolName) return;
+    const key = makeImpactKey(relPath, symbolName, line);
+    const id = drawerId || key;
+    if (state.openImpacts.has(id)) {
+      state.openImpacts.delete(id);
+      renderFiles();
+      return;
+    }
+    state.openImpacts.add(id);
+    const existing = state.impactCache.get(key);
+    const hasGitEtag = Boolean(state.data?.diff?.etag);
+    const cacheFresh = Boolean(existing?.data && (hasGitEtag || (Date.now() - (existing.ts || 0) < 4000)));
+    if (existing && (existing.loading || cacheFresh)) {
+      renderFiles();
+      return;
+    }
+
+    const reqWs = state.workspace;
+    const reqGen = cacheGen;
+    state.impactCache.set(key, { loading: true, error: '', data: null, showImports: false, ts: Date.now() });
+    renderFiles();
+
+    try {
+      const qs = new URLSearchParams({
+        workspace: reqWs,
+        path: relPath,
+        symbol: symbolName,
+        ...(className ? { className } : {}),
+        ...(kind ? { kind } : {}),
+        ...(line ? { line: String(line) } : {}),
+      });
+      const res = await apiGet(`/api/impact?${qs.toString()}`);
+      if (state.workspace !== reqWs || reqGen !== cacheGen) return;
+      if (!res.ok) {
+        state.impactCache.set(key, { loading: false, error: res.error || t('loadFailed'), data: null, showImports: false, ts: Date.now() });
+      } else {
+        state.impactCache.set(key, { loading: false, error: '', data: res, showImports: false, ts: Date.now() });
+      }
+    } catch (err) {
+      if (state.workspace !== reqWs || reqGen !== cacheGen) return;
+      state.impactCache.set(key, { loading: false, error: err?.message || t('loadFailed'), data: null, showImports: false, ts: Date.now() });
+    }
+    renderFiles();
+  }
+
+  function sendImpactToAgy(impactKey) {
+    const entry = state.impactCache.get(impactKey);
+    const data = entry?.data;
+    if (!data) return;
+    const topCallers = (data.callers || []).slice(0, 10)
+      .map((c) => `- \`${c.relPath}:${c.line}\`${c.callerName ? ` (${c.callerName})` : ''}${c.isTest ? ` [${t('kindTest')}]` : ''}`)
+      .join('\n');
+    const summaryText = data.stats.testFiles === 0
+      ? t('promptImpactNoTests', {
+          sym: data.symbol,
+          path: data.defPath,
+          line: data.defLine,
+          srcFiles: data.stats.sourceFiles,
+          callers: topCallers || t('promptImpactNoExternal'),
+        })
+      : t('promptImpactWithTests', {
+          sym: data.symbol,
+          path: data.defPath,
+          line: data.defLine,
+          srcFiles: data.stats.sourceFiles,
+          testFiles: data.stats.testFiles,
+          callers: topCallers,
+        });
+
+    const defAbs = data.defAbsPath || joinWorkspacePath(state.workspace, data.defPath);
+    if (window.sidecar?.ui?.addArtifactComment) {
+      window.sidecar.ui.addArtifactComment({
+        uri: pathToFileUri(defAbs),
+        comment: summaryText,
+        selection: `${data.defPath}:${data.defLine} (${data.symbol})`,
+        pageTitle: `${t('impactTitle')}: ${data.symbol}`,
+      });
+      showToast({ ok: true, text: t('toastImpactAttached', { sym: data.symbol }), cmd: '' }, { autoHideMs: 4000 });
+    } else if (window.sidecar?.agent?.sendMessage) {
+      window.sidecar.agent.sendMessage(summaryText);
+      showToast({ ok: true, text: t('toastImpactSent', { sym: data.symbol }), cmd: '' }, { autoHideMs: 3500 });
+    } else {
+      showToast({ ok: false, text: t('toastImpactUnavail'), cmd: '' }, { autoHideMs: 3500 });
+    }
+  }
+
+  function notifyAgyAboutRewind(label, filesList) {
+    const sep = activeLang() === 'zh' ? '、' : ', ';
+    const paths = (filesList || []).slice(0, 8).map((p) => `\`${p}\``).join(sep);
+    const msg = t('promptRewindMsg', {
+      label,
+      filesPart: paths ? t('promptRewindFilesPart', { paths }) : '',
+    });
+    const firstAbs = filesList?.[0] ? joinWorkspacePath(state.workspace, filesList[0]) : state.workspace;
+    if (window.sidecar?.ui?.addArtifactComment && firstAbs) {
+      window.sidecar.ui.addArtifactComment({
+        uri: pathToFileUri(firstAbs),
+        comment: msg,
+        selection: `Rewind: ${label}`,
+        pageTitle: `Rewind: ${label}`,
+      });
+      showToast({ ok: true, text: t('toastRewindNoteAttached'), cmd: '' }, { autoHideMs: 4000 });
+    } else if (window.sidecar?.agent?.sendMessage) {
+      window.sidecar.agent.sendMessage(msg);
+      showToast({ ok: true, text: t('toastRewindNoteSent'), cmd: '' }, { autoHideMs: 3500 });
+    } else {
+      showToast({ ok: false, text: t('toastRewindNoteUnavail'), cmd: '' }, { autoHideMs: 3500 });
+    }
+  }
+
+  async function executeRewindConfirm() {
+    const cfg = state.rewindConfirm;
+    if (!cfg || state.rewindBusy) return;
+    state.rewindBusy = true;
+    render();
+    try {
+      const convId = window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || '';
+      const res = await apiPost('/api/rewind', {
+        workspace: state.workspace,
+        scope: cfg.scope,
+        conversationId: convId,
+        turnNumber: cfg.turnNumber || null,
+        relPath: cfg.relPath || '',
+      });
+      state.rewindBusy = false;
+      state.rewindConfirm = null;
+      if (!res.ok) {
+        showToast({ ok: false, text: t('toastRewindBlocked', { err: res.error || t('unknownReason') }), cmd: '' });
+        render();
+        return;
+      }
+      const affectedPaths = [
+        ...(res.restoredFiles || []).map((f) => f.path),
+        ...(res.deletedFiles || []).map((f) => f.path),
+      ];
+      const skippedHint = res.skippedFiles?.length
+        ? `${t('skippedPrefix')}${res.skippedFiles.map((s) => `${s.path} (${s.reason})`).slice(0, 2).join('; ')}`
+        : '';
+      showToast(
+        {
+          ok: true,
+          text: activeLang() === 'zh' ? (res.summary || t('toastRewindOk')) : `${t('toastRewindOk')} (${affectedPaths.length})`,
+          cmd: `${affectedPaths.slice(0, 4).join(', ')}${skippedHint}`,
+          actions: [
+            ...(res.undoId ? [{
+              label: t('undoRewindBtn'),
+              primary: true,
+              onClick: () => triggerUndoRewind(res.undoId),
+            }] : []),
+            {
+              label: t('tellAgyBtn'),
+              onClick: () => notifyAgyAboutRewind(res.label || cfg.fileName || t('thisTurnTag'), affectedPaths),
+            },
+          ],
+        },
+        { autoHideMs: 12000 },
+      );
+      cacheGen++;
+      state.fileDiffCache.clear();
+      state.impactCache.clear();
+      state.openImpacts.clear();
+      state.etag = '';
+      await loadDiff({ force: true });
+    } catch (err) {
+      state.rewindBusy = false;
+      state.rewindConfirm = null;
+      showToast({ ok: false, text: t('toastRewindErr', { err: err?.message || err }), cmd: '' });
+      render();
+    }
+  }
+
+  async function triggerUndoRewind(undoId) {
+    if (!undoId || state.rewindBusy) return;
+    state.rewindBusy = true;
+    render();
+    try {
+      const res = await apiPost('/api/rewind-undo', {
+        workspace: state.workspace,
+        undoId,
+      });
+      state.rewindBusy = false;
+      if (!res.ok) {
+        showToast({ ok: false, text: t('toastUndoFailed', { err: res.error || t('unknownReason') }), cmd: '' });
+        render();
+        return;
+      }
+      showToast({ ok: true, text: activeLang() === 'zh' ? (res.summary || t('toastUndoOk')) : t('toastUndoOk'), cmd: '' }, { autoHideMs: 4500 });
+      cacheGen++;
+      state.fileDiffCache.clear();
+      state.impactCache.clear();
+      state.openImpacts.clear();
+      state.etag = '';
+      await loadDiff({ force: true });
+    } catch (err) {
+      state.rewindBusy = false;
+      showToast({ ok: false, text: t('toastUndoErr', { err: err?.message || err }), cmd: '' });
+      render();
+    }
   }
 
   function splitPathParts(relPath) {
@@ -613,11 +900,11 @@
 
   function formatStatusBadge(status) {
     const s = String(status || 'M').trim();
-    if (s === '??') return { letter: 'U', cls: 'status-U', tip: '未跟踪新文件' };
-    if (s.includes('D')) return { letter: 'D', cls: 'status-D', tip: '已删除' };
-    if (s.includes('R')) return { letter: 'R', cls: 'status-R', tip: '已重命名' };
-    if (s.includes('A')) return { letter: 'A', cls: 'status-A', tip: '新增文件' };
-    return { letter: 'M', cls: 'status-M', tip: '已修改' };
+    if (s === '??') return { letter: 'U', cls: 'status-U', tip: t('statusU') };
+    if (s.includes('D')) return { letter: 'D', cls: 'status-D', tip: t('statusD') };
+    if (s.includes('R')) return { letter: 'R', cls: 'status-R', tip: t('statusR') };
+    if (s.includes('A')) return { letter: 'A', cls: 'status-A', tip: t('statusA') };
+    return { letter: 'M', cls: 'status-M', tip: t('statusM') };
   }
 
   function getActiveScopeInfo() {
@@ -630,7 +917,7 @@
         totalAdded: tv.totalAdded || 0,
         totalRemoved: tv.totalRemoved || 0,
         hiddenNoiseCount: 0,
-        emptyText: '当前对话还没有 Agent 修改工作区文件的记录。可以切到「Git 变更」查看仓库 Diff。',
+        emptyText: t('emptyTurn'),
       };
     }
     if (scope === 'session') {
@@ -641,7 +928,7 @@
         totalAdded: sv.totalAdded || 0,
         totalRemoved: sv.totalRemoved || 0,
         hiddenNoiseCount: 0,
-        emptyText: '本次对话中 Agent 尚未修改任何文件。可以切到「Git 变更」查看仓库 Diff。',
+        emptyText: t('emptySession'),
       };
     }
     const diff = state.data?.diff || { files: [], totalAdded: 0, totalRemoved: 0, hiddenNoiseCount: 0 };
@@ -653,7 +940,7 @@
       hiddenNoiseCount: diff.hiddenNoiseCount || 0,
       emptyText: diff?.ok === false
         ? diff.error
-        : '当前仓库暂无未提交的 Git 变更（工作区干净）。',
+        : t('emptyGit'),
     };
   }
 
@@ -682,14 +969,12 @@
     const hasJetBrains = builtInIdes.some((i) => i.family === 'jetbrains' && i.installed);
     const byId = new Map(builtInIdes.map((i) => [i.id, i]));
 
-    const modeHint = draft.defaultMode === 'cli'
-      ? '精准复用已开窗口，支持原生左右对比（推荐）'
-      : '通过 vscode:// / cursor:// / idea:// / zed:// 协议直接唤起';
+    const modeHint = draft.defaultMode === 'cli' ? t('modeHintCli') : t('modeHintUrl');
 
     const jbHintMap = {
-      auto: '运行中省略工程目录，冷启动附带（适合单/多工程）',
-      always: '总是附带工程目录，避免已开其他工程时误入 LightEdit',
-      never: '仅传 --line 与文件路径，完全交由 IDE 自行路由',
+      auto: t('jbHintAuto'),
+      always: t('jbHintAlways'),
+      never: t('jbHintNever'),
     };
 
     // Show detected editors first, then all remaining supported editors (collapsed by default inside accordion!)
@@ -705,30 +990,39 @@
     return `<div class="settings-panel" id="settings-panel">
       <div class="settings-head">
         <div class="settings-head-left">
-          <span class="settings-title">偏好设置</span>
-          <span class="version-tag">v1.5</span>
+          <span class="settings-title">${esc(t('settingsHeading'))}</span>
+          <span class="version-tag">v2.0</span>
         </div>
-        <button class="btn btn-ghost" id="btn-close-settings" title="关闭设置">✕</button>
+        <button class="btn btn-ghost" id="btn-close-settings" title="${esc(t('settingsCloseTitle'))}">✕</button>
       </div>
 
       <div class="settings-section">
         <div class="setting-item">
-          <span class="setting-label">外部 IDE 跳转方式</span>
-          <div class="seg-control seg-2">
-            <button class="seg-btn ${draft.defaultMode === 'cli' ? 'active' : ''}" data-set-mode="cli">CLI 命令行</button>
-            <button class="seg-btn ${draft.defaultMode === 'url' ? 'active' : ''}" data-set-mode="url">URL 协议</button>
+          <span class="setting-label">${esc(t('settingUiLang'))}</span>
+          <div class="seg-control seg-3">
+            <button class="seg-btn ${(draft.uiLang || 'auto') === 'auto' ? 'active' : ''}" data-set-lang="auto">${esc(t('langAuto'))}</button>
+            <button class="seg-btn ${draft.uiLang === 'zh' ? 'active' : ''}" data-set-lang="zh">${esc(t('langZh'))}</button>
+            <button class="seg-btn ${draft.uiLang === 'en' ? 'active' : ''}" data-set-lang="en">${esc(t('langEn'))}</button>
           </div>
-          <span class="hint">${modeHint}</span>
+        </div>
+
+        <div class="setting-item">
+          <span class="setting-label">${esc(t('settingMode'))}</span>
+          <div class="seg-control seg-2">
+            <button class="seg-btn ${draft.defaultMode === 'cli' ? 'active' : ''}" data-set-mode="cli">${esc(t('modeCli'))}</button>
+            <button class="seg-btn ${draft.defaultMode === 'url' ? 'active' : ''}" data-set-mode="url">${esc(t('modeUrl'))}</button>
+          </div>
+          <span class="hint">${esc(modeHint)}</span>
         </div>
 
         ${hasJetBrains ? `<div class="setting-item">
-          <span class="setting-label">JetBrains 工程目录传参</span>
+          <span class="setting-label">${esc(t('settingJb'))}</span>
           <div class="seg-control seg-3">
-            <button class="seg-btn ${draft.jetbrainsProjectArg === 'auto' ? 'active' : ''}" data-set-jb="auto">自动</button>
-            <button class="seg-btn ${draft.jetbrainsProjectArg === 'always' ? 'active' : ''}" data-set-jb="always">总带工程</button>
-            <button class="seg-btn ${draft.jetbrainsProjectArg === 'never' ? 'active' : ''}" data-set-jb="never">仅文件</button>
+            <button class="seg-btn ${draft.jetbrainsProjectArg === 'auto' ? 'active' : ''}" data-set-jb="auto">${esc(t('jbAuto'))}</button>
+            <button class="seg-btn ${draft.jetbrainsProjectArg === 'always' ? 'active' : ''}" data-set-jb="always">${esc(t('jbAlways'))}</button>
+            <button class="seg-btn ${draft.jetbrainsProjectArg === 'never' ? 'active' : ''}" data-set-jb="never">${esc(t('jbNever'))}</button>
           </div>
-          <span class="hint">${jbHintMap[draft.jetbrainsProjectArg] || jbHintMap.auto}</span>
+          <span class="hint">${esc(jbHintMap[draft.jetbrainsProjectArg] || jbHintMap.auto)}</span>
         </div>` : ''}
       </div>
 
@@ -736,9 +1030,9 @@
         <button class="accordion-btn" id="btn-toggle-cli-overrides">
           <span class="accordion-left">
             <span class="chevron">${state.showCliOverrides ? '▾' : '▸'}</span>
-            <span>本机 IDE CLI 路径</span>
+            <span>${esc(t('cliAccordionTitle'))}</span>
           </span>
-          <span class="accordion-badge">已检测 ${installedCount} 个</span>
+          <span class="accordion-badge">${esc(t('cliDetectedBadge', { n: installedCount }))}</span>
         </button>
         ${state.showCliOverrides ? `<div class="accordion-body">
           ${overrideDefs.map((def) => {
@@ -747,7 +1041,7 @@
             return `<div class="ide-override-row">
               <div class="ide-override-head">
                 <span>${esc(def.label)}</span>
-                ${detectedCli ? '<span class="ide-found-tag">● 自动探测成功</span>' : '<span class="ide-missing-tag">未自动找到</span>'}
+                ${detectedCli ? `<span class="ide-found-tag">${esc(t('cliFoundTag'))}</span>` : `<span class="ide-missing-tag">${esc(t('cliMissingTag'))}</span>`}
               </div>
               <input class="text-input" data-draft-cli="${esc(def.id)}" value="${esc(draft.customCliPaths[def.id] || '')}" placeholder="${esc(detectedCli || def.fallbackPlaceholder)}" />
             </div>`;
@@ -758,29 +1052,29 @@
       <div>
         <div class="switch-row" id="btn-toggle-custom-ide" role="switch" aria-checked="${draft.customIde.enabled ? 'true' : 'false'}">
           <div class="switch-meta">
-            <span class="setting-label">自定义 IDE 命令模板</span>
-            <span class="hint">支持 Cursor / Windsurf / Sublime / Neovide 等</span>
+            <span class="setting-label">${esc(t('customIdeTitle'))}</span>
+            <span class="hint">${esc(t('customIdeHint'))}</span>
           </div>
           <span class="toggle-switch ${draft.customIde.enabled ? 'on' : ''}"></span>
         </div>
         ${draft.customIde.enabled ? `<div class="custom-ide-body">
           <div class="preset-row">
-            <span class="hint">快速套用：</span>
+            <span class="hint">${esc(t('presetApply'))}</span>
             <button class="preset-chip" data-preset-ide="cursor">Cursor</button>
             <button class="preset-chip" data-preset-ide="windsurf">Windsurf</button>
             <button class="preset-chip" data-preset-ide="sublime">Sublime</button>
             <button class="preset-chip" data-preset-ide="neovide">Neovide</button>
           </div>
           <div class="field">
-            <label>显示名称</label>
-            <input class="text-input" data-draft-custom="name" value="${esc(draft.customIde.name)}" placeholder="自定义 IDE" />
+            <label>${esc(t('customNameLabel'))}</label>
+            <input class="text-input" data-draft-custom="name" value="${esc(draft.customIde.name)}" placeholder="${esc(t('customIdeDefaultName'))}" />
           </div>
           <div class="field">
-            <label>跳转命令模板</label>
+            <label>${esc(t('customJumpLabel'))}</label>
             <input class="text-input" data-draft-custom="jumpCmd" value="${esc(draft.customIde.jumpCmd)}" placeholder='cursor --goto "{{filename}}:{{line}}:{{column}}"' />
           </div>
           <div class="field">
-            <label>原生对比模板（可选）</label>
+            <label>${esc(t('customDiffLabel'))}</label>
             <input class="text-input" data-draft-custom="diffCmd" value="${esc(draft.customIde.diffCmd)}" placeholder='cursor --diff "{{oldFile}}" "{{newFile}}"' />
           </div>
           <div class="var-pills">
@@ -794,42 +1088,141 @@
       </div>
 
       <div class="settings-foot">
-        <button class="btn btn-ghost" id="btn-reset-settings">恢复默认</button>
+        <button class="btn btn-ghost" id="btn-reset-settings">${esc(t('resetSettings'))}</button>
         <div class="row">
-          <button class="btn btn-ghost" id="btn-cancel-settings">取消</button>
-          <button class="btn btn-primary" id="btn-save-settings">保存设置</button>
+          <button class="btn btn-ghost" id="btn-cancel-settings">${esc(t('cancel'))}</button>
+          <button class="btn btn-primary" id="btn-save-settings">${esc(t('saveSettings'))}</button>
         </div>
       </div>
     </div>`;
   }
 
   function renderCommentBox() {
-    const t = state.commentTarget;
+    const target = state.commentTarget;
     return `<div class="comment-composer">
-      <div class="hint">批注目标：<strong>${esc(t.label)}</strong>（将挂到你的下一条 Agy 消息）</div>
-      <textarea id="comment-textarea" placeholder="写下修改意见，例如：这里边界条件需要处理、或拆成独立函数…"></textarea>
+      <div class="hint">${esc(t('commentTargetPrefix'))}<strong>${esc(target.label)}</strong>${esc(t('commentTargetHint'))}</div>
+      <textarea id="comment-textarea" placeholder="${esc(t('commentPlaceholder'))}">${esc(target.draft || '')}</textarea>
       <div class="row-between">
-        <span class="hint">${IS_MAC_UI ? '⌘+Enter' : 'Ctrl+Enter'} 提交 · Esc 取消</span>
+        <span class="hint">${esc(t('commentShortcut', { key: IS_MAC_UI ? '⌘+Enter' : 'Ctrl+Enter' }))}</span>
         <div class="row">
-          <button class="btn btn-ghost" id="btn-comment-cancel">取消</button>
-          <button class="btn btn-primary" id="btn-comment-send">附加到 Agy</button>
+          <button class="btn btn-ghost" id="btn-comment-cancel">${esc(t('cancel'))}</button>
+          <button class="btn btn-primary" id="btn-comment-send">${esc(t('attachToAgy'))}</button>
         </div>
       </div>
     </div>`;
   }
 
-  function renderSymbolInline(sym, className, f) {
+  function renderImpactDrawer(drawerId, impactKey, sym) {
+    if (!state.openImpacts.has(drawerId)) return '';
+    const entry = state.impactCache.get(impactKey);
+    if (!entry || entry.loading) {
+      return `<div class="impact-drawer">
+        <div class="impact-head">
+          <span class="impact-loading" style="padding:0">${esc(t('impactLoading', { sym: sym.name }))}</span>
+          <button class="toast-close" data-impact-close="${esc(drawerId)}" title="${esc(t('close'))}">×</button>
+        </div>
+      </div>`;
+    }
+    if (entry.error) {
+      return `<div class="impact-drawer">
+        <div class="impact-head">
+          <span class="impact-title" style="color:var(--jp-del-fg)">${esc(t('impactFailed', { err: entry.error }))}</span>
+          <button class="toast-close" data-impact-close="${esc(drawerId)}" title="${esc(t('close'))}">×</button>
+        </div>
+      </div>`;
+    }
+    const data = entry.data;
+    const stats = data.stats || {};
+    const callers = data.callers || [];
+    const imports = data.imports || [];
+    const kindLabels = {
+      call: t('kindCall'),
+      type: t('kindType'),
+      ref: t('kindRef'),
+      import: t('kindImport'),
+    };
+
+    const statSummary = callers.length > 0
+      ? t('impactStats', { srcFiles: stats.sourceFiles, srcHits: stats.sourceHits, testFiles: stats.testFiles })
+      : t('impactNone');
+
+    const renderHitRow = (c) => {
+      const { dir, name } = splitPathParts(c.relPath);
+      const shortDir = compactDir(dir);
+      const badgeCls = c.isTest ? 'tag-test' : `tag-${c.kind}`;
+      const badgeText = c.isTest ? t('kindTest') : (kindLabels[c.kind] || t('kindRef'));
+      return `<div class="impact-row" data-jump-file="${esc(c.absPath)}" data-jump-line="${c.line}" data-jump-label="${esc(name)}:L${c.line}" title="${esc(c.relPath)}:${c.line} · ${esc(t('clickJumpIde'))}">
+        <div class="impact-row-top">
+          <div class="impact-row-left">
+            <span class="impact-file">${esc(name)}</span>
+            ${shortDir ? `<span class="impact-dir">${esc(shortDir)}</span>` : ''}
+            ${c.callerName ? `<span class="impact-caller">ƒ ${esc(c.callerName)}</span>` : ''}
+          </div>
+          <div class="impact-row-right">
+            <span class="impact-tag ${badgeCls}">${esc(badgeText)}</span>
+            <span class="impact-ln">L${c.line}</span>
+            <span class="jump-hint">↗</span>
+          </div>
+        </div>
+        ${c.snippet ? `<div class="impact-snippet">${esc(c.snippet)}</div>` : ''}
+      </div>`;
+    };
+
+    const emptyTail = imports.length
+      ? t('impactEmptyWithImports', { n: imports.length })
+      : t('impactEmptyFallback');
+
+    return `<div class="impact-drawer">
+      <div class="impact-head">
+        <div class="impact-head-left">
+          <span class="impact-title">${esc(t('impactTitle'))}</span>
+          <span class="impact-stat">${esc(statSummary)}</span>
+          ${stats.sourceFiles > 0 && stats.testFiles === 0 ? `<span class="impact-warn-pill" title="${esc(stats.truncated ? t('impactNoTestsScannedTitle') : t('impactNoTestsTitle'))}">${esc(stats.truncated ? t('impactNoTestsScanned') : t('impactNoTests'))}</span>` : ''}
+          ${data.isGenericName ? `<span class="impact-muted-pill" title="${esc(t('impactGenericTitle'))}">${esc(t('impactGeneric'))}</span>` : ''}
+        </div>
+        <div class="impact-head-right">
+          <button class="impact-send-btn" data-impact-send="${esc(impactKey)}" title="${esc(t('impactSendTitle'))}">${esc(t('impactSendBtn'))}</button>
+          <button class="toast-close" data-impact-close="${esc(drawerId)}" title="${esc(t('impactCloseTitle'))}">×</button>
+        </div>
+      </div>
+      ${callers.length > 0
+        ? `<div class="impact-list">${callers.map(renderHitRow).join('')}</div>`
+        : `<div class="impact-empty">${t('impactEmpty', { token: esc(data.searchToken), tail: esc(emptyTail) })}</div>`}
+      ${imports.length > 0 ? `<div class="impact-imports-bar">
+        <button class="impact-imports-toggle" data-impact-toggle-imports="${esc(impactKey)}">
+          ${esc(entry.showImports ? t('impactHideImports', { n: imports.length }) : t('impactShowImports', { n: imports.length }))}
+        </button>
+        ${entry.showImports ? `<div class="impact-list">${imports.map(renderHitRow).join('')}</div>` : ''}
+      </div>` : ''}
+      ${stats.truncated ? `<div class="impact-foot-hint">${esc(t('impactTruncatedHint'))}</div>` : ''}
+    </div>`;
+  }
+
+  function renderSymbolInline(sym, className, f, instancePrefix = 'hunk') {
     const symIcon = sym.kind === 'constructor' ? 'ⓒ' : (sym.kind === 'class' ? '◇' : 'ƒ');
     const shortLabel = sym.displayClass ? `${sym.displayClass}.${sym.name}` : sym.name;
     const paramsStr = sym.kind !== 'class' ? `(${sym.params || ''})` : '';
-    const fullTip = `${sym.fullName || shortLabel}${paramsStr} · L${sym.jumpLine}，点击直跳 IDE`;
+    const fullTip = `${sym.fullName || shortLabel}${paramsStr} · L${sym.jumpLine} · ${t('clickJumpIde')}`;
+    const defLine = sym.nameLine || sym.startLine || sym.jumpLine;
+    const impactKey = makeImpactKey(f.path, sym.name, defLine);
+    const drawerId = `${instancePrefix}::${impactKey}`;
+    const isImpactOpen = state.openImpacts.has(drawerId);
+    const cachedImpact = state.impactCache.get(impactKey)?.data;
+    const impactCount = cachedImpact ? cachedImpact.stats?.totalCallers : null;
+    const impactBtnHtml = !f.isDeleted
+      ? `<button class="impact-btn ${isImpactOpen ? 'active' : ''}" data-impact-drawer="${esc(drawerId)}" data-impact-path="${esc(f.path)}" data-impact-sym="${esc(sym.name)}" data-impact-cls="${esc(sym.className || '')}" data-impact-kind="${esc(sym.kind || '')}" data-impact-line="${defLine}" title="${esc(t('impactBtnTitle', { sym: sym.name }))}">${esc(t('impactBtn'))}${impactCount !== null ? ` ${impactCount}` : ''}</button>`
+      : '';
     return `<div class="${className}" ${f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${sym.jumpLine}" data-jump-label="${esc(shortLabel)}()"`} title="${esc(fullTip)}">
       <span class="hunk-sym-left">
         <span class="method-sym">${symIcon}</span>
         ${sym.displayClass ? `<span class="hunk-cls">${esc(sym.displayClass)}.</span>` : ''}<span class="hunk-fn">${esc(sym.name)}</span>${paramsStr ? `<span class="hunk-params">${esc(paramsStr)}</span>` : ''}
       </span>
-      <span class="hunk-meta">L${sym.jumpLine} <span class="jump-hint">↗</span></span>
-    </div>`;
+      <span class="hunk-meta">
+        ${impactBtnHtml}
+        <span>L${sym.jumpLine}</span>
+        <span class="jump-hint">↗</span>
+      </span>
+    </div>${renderImpactDrawer(drawerId, impactKey, sym)}`;
   }
 
   function formatHunkFallback(h) {
@@ -845,21 +1238,21 @@
   function renderExpandedDiff(scope, f, fileName, selectedIdeObj) {
     const cached = getCachedDiff(scope, f);
     if (!cached || (cached.loading && !cached.hunks?.length)) {
-      return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">加载代码 Diff 中…</div></div>`;
+      return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">${esc(t('loadingDiff'))}</div></div>`;
     }
     if (cached.error && !cached.hunks?.length) {
-      return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading" style="color:var(--jp-del-fg)">加载失败: ${esc(cached.error)}</div></div>`;
+      return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading" style="color:var(--jp-del-fg)">${esc(t('loadFailed'))}: ${esc(cached.error)}</div></div>`;
     }
     if (cached.reason) {
       return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">${esc(cached.reason)}</div></div>`;
     }
     if (!cached.hunks?.length) {
-      return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">无文本差异内容</div></div>`;
+      return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">${esc(t('noTextDiff'))}</div></div>`;
     }
 
     const hunksHtml = cached.hunks.map((h, hunkIdx) => {
       const hunkHeadHtml = h.symbol
-        ? renderSymbolInline(h.symbol, 'hunk-head', f)
+        ? renderSymbolInline(h.symbol, 'hunk-head', f, `hunk:${hunkIdx}`)
         : `<div class="hunk-head" ${f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${h.newStart}" data-jump-label="${esc(fileName)}:L${h.newStart}"`} title="${esc(h.header || '')}">
             <span class="hunk-range">${esc(formatHunkFallback(h))}</span>
             <span class="hunk-meta"><span class="jump-hint">↗</span></span>
@@ -867,7 +1260,7 @@
 
       const linesHtml = (h.lines || []).map((l, lineIdx) => {
         const dividerHtml = l.methodDivider
-          ? renderSymbolInline(l.methodDivider, 'method-divider', f)
+          ? renderSymbolInline(l.methodDivider, 'method-divider', f, `div:${hunkIdx}:${lineIdx}`)
           : '';
         const targetLine = l.newLine ?? l.anchorNewLine ?? h.newStart;
         const sign = l.type === 'add' ? '+' : (l.type === 'del' ? '-' : ' ');
@@ -875,9 +1268,9 @@
         const rowKey = `diff:${f.absPath}:${hunkIdx}:${lineIdx}`;
         const isCommenting = state.commentTarget && state.commentTarget.rowKey === rowKey;
         const codeHtml = l.html !== undefined ? l.html : esc(l.text);
-        return `${dividerHtml}<div class="diff-line ${l.type}" ${f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${targetLine}" data-jump-label="${esc(lineLabel)}"`} title="${f.isDeleted ? '已删除文件' : `点击跳到第 ${targetLine} 行`}">
+        return `${dividerHtml}<div class="diff-line ${l.type}" ${f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${targetLine}" data-jump-label="${esc(lineLabel)}"`} title="${esc(f.isDeleted ? t('deletedFileTip') : t('clickJumpLine', { line: targetLine }))}">
           <span class="diff-gutter">
-            <button class="gutter-comment" data-comment-row="${esc(rowKey)}" data-comment-file="${esc(f.absPath)}" data-comment-rel="${esc(f.path)}" data-comment-line="${targetLine}" data-comment-label="${esc(lineLabel)}" data-comment-code="${esc(l.text)}" title="对此行添加批注到 Agy">+</button>
+            <button class="gutter-comment" data-comment-row="${esc(rowKey)}" data-comment-file="${esc(f.absPath)}" data-comment-rel="${esc(f.path)}" data-comment-line="${targetLine}" data-comment-label="${esc(lineLabel)}" data-comment-code="${esc(l.text)}" title="${esc(t('addLineCommentTip'))}">+</button>
             <span class="ln">${l.newLine ?? ''}</span>
             <span class="sign">${sign}</span>
           </span>
@@ -891,10 +1284,10 @@
 
     const footerHtml = cached.truncated
       ? `<div class="diff-footer">
-          <span>还有 ${cached.omittedLines} 行未展开（共 ${cached.totalLines} 行）</span>
+          <span>${esc(t('diffOmitted', { omitted: cached.omittedLines, total: cached.totalLines }))}</span>
           <div class="row">
-            <button class="btn" data-load-full="${esc(f.path)}" data-load-old="${esc(f.oldPath || '')}" ${cached.loadingFull ? 'disabled' : ''}>${cached.loadingFull ? '展开中…' : '展开剩余'}</button>
-            ${selectedIdeObj?.supportsNativeDiff ? `<button class="btn btn-primary" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}">在 ${esc(selectedIdeObj.shortName)} 看完整 Diff</button>` : ''}
+            <button class="btn" data-load-full="${esc(f.path)}" data-load-old="${esc(f.oldPath || '')}" ${cached.loadingFull ? 'disabled' : ''}>${esc(cached.loadingFull ? t('expanding') : t('expandRemaining'))}</button>
+            ${selectedIdeObj?.supportsNativeDiff ? `<button class="btn btn-primary" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}">${esc(t('fullDiffInIde', { ide: selectedIdeObj.shortName }))}</button>` : ''}
           </div>
         </div>`
       : '';
@@ -912,7 +1305,13 @@
         const shortLabel = m.displayClass ? `${m.displayClass}.${m.name}()` : `${m.name}()`;
         const rowKey = `method:${f.absPath}:${idx}:${m.jumpLine}`;
         const isCommenting = state.commentTarget && state.commentTarget.rowKey === rowKey;
-        return `<div class="method-row" data-jump-file="${esc(f.absPath)}" data-jump-line="${m.jumpLine}" data-jump-label="${esc(shortLabel)}" title="${esc(fullLabel)} · 变更行 L${m.jumpLine}">
+        const defLine = m.nameLine || m.startLine || m.jumpLine;
+        const impactKey = makeImpactKey(f.path, m.name, defLine);
+        const drawerId = `outline:${idx}::${impactKey}`;
+        const isImpactOpen = state.openImpacts.has(drawerId);
+        const cachedImpact = state.impactCache.get(impactKey)?.data;
+        const impactCount = cachedImpact ? cachedImpact.stats?.totalCallers : null;
+        return `<div class="method-row" data-jump-file="${esc(f.absPath)}" data-jump-line="${m.jumpLine}" data-jump-label="${esc(shortLabel)}" title="${esc(fullLabel)} · ${esc(t('changedLineTip', { line: m.jumpLine }))}">
           <div class="method-main">
             <span class="method-sym">${m.kind === 'constructor' ? 'ⓒ' : 'ƒ'}</span>
             ${m.displayClass ? `<span class="method-cls">${esc(m.displayClass)}.</span>` : ''}<span class="method-name">${esc(m.name)}</span><span class="method-params">(${esc(m.params || '')})</span>
@@ -920,11 +1319,13 @@
           <div class="method-right">
             <span class="add">+${m.added}</span>
             ${m.removed ? `<span class="del">-${m.removed}</span>` : ''}
+            <button class="impact-btn ${isImpactOpen ? 'active' : ''}" data-impact-drawer="${esc(drawerId)}" data-impact-path="${esc(f.path)}" data-impact-sym="${esc(m.name)}" data-impact-cls="${esc(m.className || '')}" data-impact-kind="${esc(m.kind || '')}" data-impact-line="${defLine}" title="${esc(t('impactBtnTitle', { sym: m.name }))}">${esc(t('impactBtn'))}${impactCount !== null ? ` ${impactCount}` : ''}</button>
             <span>L${m.jumpLine}</span>
-            <button class="comment-trigger" data-comment-row="${esc(rowKey)}" data-comment-file="${esc(f.absPath)}" data-comment-rel="${esc(f.path)}" data-comment-line="${m.jumpLine}" data-comment-label="${esc(shortLabel)}" title="对此函数/方法添加批注到 Agy">💬</button>
+            <button class="comment-trigger" data-comment-row="${esc(rowKey)}" data-comment-file="${esc(f.absPath)}" data-comment-rel="${esc(f.path)}" data-comment-line="${m.jumpLine}" data-comment-label="${esc(shortLabel)}" title="${esc(t('addMethodCommentTip'))}">💬</button>
             <span class="jump-hint">↗</span>
           </div>
         </div>
+        ${renderImpactDrawer(drawerId, impactKey, m)}
         ${isCommenting ? renderCommentBox() : ''}`;
       }).join('')}
     </div>`;
@@ -937,7 +1338,7 @@
       rootEl.innerHTML = `<div class="shell">
         <div id="chrome-host"></div>
         <div class="filter-bar">
-          <input class="filter-input" id="filter-input" placeholder="过滤文件 / 函数 / 方法…" />
+          <input class="filter-input" id="filter-input" placeholder="${esc(t('filterPlaceholder'))}" />
           <div id="filter-chips-host" style="display:flex;align-items:center;gap:5px;flex-shrink:0"></div>
         </div>
         <div id="files-host"></div>
@@ -971,13 +1372,14 @@
     const chipsHost = document.getElementById('filter-chips-host');
     if (!chipsHost) return;
     chipsHost.innerHTML = `
-      <button class="chip ${state.viewMode === 'diff' ? 'active' : ''}" id="btn-view-mode" title="切换默认展开代码 Diff 或仅看文件/函数大纲">${state.viewMode === 'diff' ? '代码视图' : '大纲视图'}</button>
-      ${scopeInfo.scope === 'git' && scopeInfo.hiddenNoiseCount > 0 ? `<button class="chip ${state.hideNoise ? 'active' : ''}" id="btn-hide-noise" title="隐藏 lockfiles / 生成文件 / 已删除文件">仅代码</button>` : ''}
+      <button class="chip ${state.viewMode === 'diff' ? 'active' : ''}" id="btn-view-mode" title="${esc(t('viewModeTitle'))}">${esc(state.viewMode === 'diff' ? t('viewDiff') : t('viewOutline'))}</button>
+      ${scopeInfo.scope === 'git' && scopeInfo.hiddenNoiseCount > 0 ? `<button class="chip ${state.hideNoise ? 'active' : ''}" id="btn-hide-noise" title="${esc(t('codeOnlyTitle'))}">${esc(t('codeOnly'))}</button>` : ''}
     `;
   }
 
   function renderFiles() {
     ensureShellMounted();
+    syncDocLang();
     const filesHost = document.getElementById('files-host');
     if (!filesHost) return;
 
@@ -996,11 +1398,11 @@
     renderFilterChips(scopeInfo);
 
     const filesHtml = !state.data
-      ? '<div class="empty">正在扫描仓库与变更…</div>'
+      ? `<div class="empty">${esc(t('scanning'))}</div>`
       : files.length === 0
         ? `<div class="empty">${
             scopeInfo.allFiles.length > 0
-              ? '没有符合当前筛选条件的文件或符号。'
+              ? esc(t('noFilterMatch'))
               : esc(scopeInfo.emptyText)
           }</div>`
         : files.map((f) => {
@@ -1012,44 +1414,72 @@
           const badge = formatStatusBadge(f.status);
 
           const outlineBtnHtml = state.viewMode === 'diff' && !f.isDeleted && f.methods?.length > 0
-            ? `<button class="outline-link ${isOutlineOpen ? 'active' : ''}" data-toggle-outline="${esc(f.path)}" title="展开/收起本文件 ${f.methods.length} 个变更函数大纲"><span class="outline-fn">ƒ</span>${f.methods.length}</button>`
+            ? `<button class="outline-link ${isOutlineOpen ? 'active' : ''}" data-toggle-outline="${esc(f.path)}" title="${esc(t('outlineBtnTitle', { n: f.methods.length }))}"><span class="outline-fn">ƒ</span>${f.methods.length}</button>`
             : '';
 
           const restRightHtml = f.isDeleted
-            ? `<span class="muted-badge">已删除</span>
+            ? `<span class="muted-badge">${esc(t('deletedBadge'))}</span>
                <div class="file-stats">${f.removed ? `<span class="del">-${f.removed}</span>` : ''}</div>`
             : `<div class="file-stats">
                  ${f.added ? `<span class="add">+${f.added}</span>` : ''}
                  ${f.removed ? `<span class="del">-${f.removed}</span>` : ''}
                </div>
-               <button class="quick-jump-icon" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" data-jump-label="${esc(name)}:L${f.firstChangedLine}" title="在 ${esc(selectedIdeObj?.name || 'IDE')} 中打开">↗</button>`;
+               <button class="quick-jump-icon" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" data-jump-label="${esc(name)}:L${f.firstChangedLine}" title="${esc(t('openInIdeTitle', { ide: selectedIdeObj?.name || 'IDE' }))}">↗</button>`;
 
-          const deletedHasHover = Boolean(selectedIdeObj?.supportsNativeDiff);
-          const noHoverActions = f.isDeleted && !deletedHasHover;
+          const statusStr = String(f.status || 'M').trim();
+          const isNewForGitRewind = statusStr === '??' || statusStr === 'A' || statusStr.startsWith('A');
+          const isRenamedForGitRewind = statusStr.includes('R');
+          const rewindTip = scopeInfo.scope === 'turn'
+            ? t('rewindFileTipTurn')
+            : (isNewForGitRewind
+                ? t('rewindFileTipNew')
+                : (isRenamedForGitRewind ? t('rewindFileTipRename') : t('rewindFileTipHead')));
+          const rewindFileBtn = `<button class="action-ghost action-rewind" data-rewind-file="${esc(f.path)}" title="${esc(rewindTip)}">↺</button>`;
+          const isRewindConfirming = Boolean(state.rewindConfirm && state.rewindConfirm.relPath === f.path);
 
           const hoverActionsHtml = f.isDeleted
-            ? (deletedHasHover
-                ? `<span class="muted-badge">已删除</span>
-                   <button class="action-ghost" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}" title="在 ${esc(selectedIdeObj.name)} 中查看被删除的内容">Diff</button>`
-                : '')
+            ? `<span class="muted-badge">${esc(t('deletedBadge'))}</span>
+               ${rewindFileBtn}
+               ${selectedIdeObj?.supportsNativeDiff ? `<button class="action-ghost" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}" title="${esc(t('ideDiffDeletedTitle', { ide: selectedIdeObj.name }))}">Diff</button>` : ''}`
             : `${outlineBtnHtml}
-               <button class="action-ghost" data-agy-file="${esc(f.absPath)}" title="在 Agy 侧边栏打开内置文件预览">预览</button>
-               ${selectedIdeObj?.supportsNativeDiff ? `<button class="action-ghost" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}" title="在 ${esc(selectedIdeObj.name)} 中打开原生左右对比">Diff</button>` : ''}
-               <button class="action-primary" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" data-jump-label="${esc(name)}:L${f.firstChangedLine}" title="在 ${esc(selectedIdeObj?.name || 'IDE')} 中打开并定位到首个变更行">打开 ↗</button>`;
+               ${rewindFileBtn}
+               <button class="action-ghost" data-agy-file="${esc(f.absPath)}" title="${esc(t('previewBtnTitle'))}">${esc(t('previewBtn'))}</button>
+               ${selectedIdeObj?.supportsNativeDiff ? `<button class="action-ghost" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}" title="${esc(t('ideDiffBtnTitle', { ide: selectedIdeObj.name }))}">Diff</button>` : ''}
+               <button class="action-primary" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" data-jump-label="${esc(name)}:L${f.firstChangedLine}" title="${esc(t('openBtnTitle', { ide: selectedIdeObj?.name || 'IDE' }))}">${esc(t('openBtn'))}</button>`;
 
-          return `<div class="file-card ${f.isDeleted ? 'is-deleted' : ''} ${hasBody ? '' : 'is-collapsed'} ${isOutlineOpen ? 'has-outline-open' : ''} ${noHoverActions ? 'no-hover-actions' : ''}">
-            <div class="file-head" data-toggle-file="${esc(f.path)}" title="${esc(f.path)}（点击展开/收起内联 Diff）">
+          const confirmTurnTag = state.rewindConfirm?.turnNumber ? t('turnNth', { n: state.rewindConfirm.turnNumber }) : t('thisTurnTag');
+          const fileConfirmDesc = scopeInfo.scope === 'turn'
+            ? t('rewindFileConfirmTurn', { turnTag: esc(confirmTurnTag), path: esc(f.path) })
+            : (isNewForGitRewind
+                ? t('rewindFileConfirmNew', { path: esc(f.path) })
+                : (isRenamedForGitRewind
+                    ? t('rewindFileConfirmRename', { path: esc(f.path) })
+                    : t('rewindFileConfirmHead', { path: esc(f.path) })));
+
+          const fileRewindConfirmHtml = isRewindConfirming
+            ? `<div class="rewind-confirm-bar">
+                <span class="rewind-confirm-text">${fileConfirmDesc}</span>
+                <div class="row">
+                  <button class="btn btn-ghost" id="btn-rewind-cancel" ${state.rewindBusy ? 'disabled' : ''}>${esc(t('cancel'))}</button>
+                  <button class="btn btn-warn" id="btn-rewind-confirm" ${state.rewindBusy || state.loading ? 'disabled' : ''}>${esc(state.rewindBusy ? t('rewinding') : t('confirmRevert'))}</button>
+                </div>
+              </div>`
+            : '';
+
+          return `<div class="file-card ${f.isDeleted ? 'is-deleted' : ''} ${hasBody || isRewindConfirming ? '' : 'is-collapsed'} ${isOutlineOpen ? 'has-outline-open' : ''}">
+            <div class="file-head" data-toggle-file="${esc(f.path)}" title="${esc(t('fileHeadTitle', { path: f.path }))}">
               <div class="file-title-group">
                 <span class="chevron">${isOpen ? '▾' : '▸'}</span>
-                <span class="status-letter ${badge.cls}" title="${badge.tip}">${badge.letter}</span>
+                <span class="status-letter ${badge.cls}" title="${esc(badge.tip)}">${badge.letter}</span>
                 <span class="file-name">${esc(name)}</span>
                 ${shortDir ? `<span class="file-dir-inline" title="${esc(dir)}">${esc(shortDir)}</span>` : ''}
-                ${scopeInfo.scope === 'git' && f.touchedByAgent ? '<span class="agent-tag" title="由 Agent 修改">AI</span>' : ''}
-                ${f.isGenerated ? '<span class="muted-badge">生成</span>' : ''}
+                ${scopeInfo.scope === 'git' && f.touchedByAgent ? `<span class="agent-tag" title="${esc(t('agentTagTitle'))}">AI</span>` : ''}
+                ${f.isGenerated ? `<span class="muted-badge">${esc(t('generatedBadge'))}</span>` : ''}
               </div>
               <div class="file-rest-right">${restRightHtml}</div>
-              ${hoverActionsHtml ? `<div class="file-hover-actions">${hoverActionsHtml}</div>` : ''}
+              <div class="file-hover-actions">${hoverActionsHtml}</div>
             </div>
+            ${fileRewindConfirmHtml}
             ${renderMethodsBlock(scopeInfo.scope, f)}
             ${isOpen ? renderExpandedDiff(scopeInfo.scope, f, name, selectedIdeObj) : ''}
           </div>`;
@@ -1059,14 +1489,27 @@
     const shownAdded = isFiltered ? files.reduce((s, f) => s + (f.added || 0), 0) : scopeInfo.totalAdded;
     const shownRemoved = isFiltered ? files.reduce((s, f) => s + (f.removed || 0), 0) : scopeInfo.totalRemoved;
     const largeBanner = scopeInfo.scope === 'git' && state.data?.diff?.diffTooLarge
-      ? '<div class="hint" style="padding:4px 6px;margin-bottom:6px;border-radius:6px;background:var(--jp-bg-2);border:1px solid var(--jp-border)">仓库变更超过 12 MB，已切换按文件懒加载模式（点击任意文件查看 Diff）。</div>'
+      ? `<div class="hint" style="padding:4px 6px;margin-bottom:6px;border-radius:6px;background:var(--jp-bg-2);border:1px solid var(--jp-border)">${esc(t('largeBanner'))}</div>`
+      : '';
+
+    // Auto-clear hidden file-level rewind confirmation so polling never freezes if filtered out
+    if (state.rewindConfirm?.relPath && !files.some((f) => f.path === state.rewindConfirm.relPath)) {
+      state.rewindConfirm = null;
+    }
+
+    const lastUndo = state.data?.rewindInfo?.lastUndo || null;
+    const undoPillHtml = lastUndo
+      ? `<button class="undo-pill" data-undo-rewind="${esc(lastUndo.undoId)}" title="${esc(t('undoPillTitle', { label: lastUndo.label }))}">${esc(t('undoPill'))}</button>`
       : '';
 
     filesHost.innerHTML = `
       ${largeBanner}
       <div class="summary-bar" style="margin-bottom:8px">
-        <span>${files.length}${files.length !== scopeInfo.allFiles.length ? ` / ${scopeInfo.allFiles.length}` : ''} 个文件 · 悬停文件栏可预览/Diff</span>
-        <span><span class="add">+${shownAdded}</span> <span class="del">-${shownRemoved}</span></span>
+        <span>${esc(t('summaryFiles', { shown: files.length, totalPart: files.length !== scopeInfo.allFiles.length ? ` / ${scopeInfo.allFiles.length}` : '' }))}</span>
+        <span class="summary-right">
+          ${undoPillHtml}
+          <span class="add">+${shownAdded}</span> <span class="del">-${shownRemoved}</span>
+        </span>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px">${filesHtml}</div>
     `;
@@ -1077,6 +1520,7 @@
 
   function renderChrome() {
     ensureShellMounted();
+    syncDocLang();
     const chromeHost = document.getElementById('chrome-host');
     if (!chromeHost) return;
 
@@ -1087,48 +1531,74 @@
     const scopeInfo = getActiveScopeInfo();
     const recentWorkspaces = state.data?.recentWorkspaces || [];
     const selectedIdeObj = ides.find((i) => i.id === state.selectedIde);
-    const repoName = state.workspace ? state.workspace.split(/[\\/]/).filter(Boolean).pop() : '未选择仓库';
+    const repoName = state.workspace ? state.workspace.split(/[\\/]/).filter(Boolean).pop() : t('noRepo');
 
     const selectedDotCls = selectedIdeObj?.running ? 'running' : (selectedIdeObj?.installed ? 'installed' : '');
     const ideOptionsHtml = ides.length
       ? ides.map((ide) => {
-          const suffix = ide.running ? ' · 运行中' : (ide.installed ? '' : ' (未装)');
-          return `<option value="${esc(ide.id)}" ${state.selectedIde === ide.id ? 'selected' : ''} ${ide.installed ? '' : 'disabled'}>${esc(ide.shortName || ide.name)}${suffix}</option>`;
+          const suffix = ide.running ? t('ideRunningSuffix') : (ide.installed ? '' : t('ideMissingSuffix'));
+          return `<option value="${esc(ide.id)}" ${state.selectedIde === ide.id ? 'selected' : ''} ${ide.installed ? '' : 'disabled'}>${esc(ide.shortName || ide.name)}${esc(suffix)}</option>`;
         }).join('')
-      : '<option value="">检测 IDE 中…</option>';
+      : `<option value="">${esc(t('detectingIdes'))}</option>`;
 
     const turnCount = turnView?.totalFiles || 0;
     const sessionCount = sessionView?.totalFiles || 0;
     const gitCount = diff?.codeFilesCount ?? diff?.totalFiles ?? 0;
 
+    const selectedTurnNum = turnView?.selectedTurn?.turnNumber || null;
+    const turnSnapMeta = selectedTurnNum ? state.data?.rewindInfo?.turnSnapshots?.[selectedTurnNum] : null;
+    const isTurnRewindConfirming = Boolean(state.rewindConfirm && !state.rewindConfirm.relPath && state.rewindConfirm.scope === 'turn');
+
+    const snapHintText = turnSnapMeta?.hasExactSnapshot
+      ? t('snapExact')
+      : (turnSnapMeta?.hasPartialSnapshot
+          ? t('snapPartial', { a: turnSnapMeta.snapshotFiles, b: turnSnapMeta.totalFiles })
+          : t('snapReverse'));
+    const overlapWarning = turnSnapMeta?.laterOverlapCount > 0
+      ? t('overlapWarn', { n: turnSnapMeta.laterOverlapCount })
+      : '';
+
     const turnSelectorHtml = scopeInfo.scope === 'turn' && turnView?.turnsMeta?.length > 0
       ? `<div class="turn-bar">
-          <select class="turn-select" id="sel-turn" title="切换查看本次对话中不同轮次的 Agent 改动">
-            ${[...turnView.turnsMeta].reverse().map((t, idx) => {
-              const isSelected = turnView.selectedTurn?.turnNumber === t.turnNumber;
-              const prefix = idx === 0 ? '最新一轮' : `第 ${t.turnNumber} 轮`;
-              return `<option value="${t.turnNumber}" ${isSelected ? 'selected' : ''}>${prefix} · ${esc(t.prompt)} (${t.fileCount} 文件)</option>`;
+          <select class="turn-select" id="sel-turn" title="${esc(t('turnSelectTitle'))}">
+            ${[...turnView.turnsMeta].reverse().map((tm, idx) => {
+              const isSelected = turnView.selectedTurn?.turnNumber === tm.turnNumber;
+              const prefix = idx === 0 ? t('turnLatest') : t('turnNth', { n: tm.turnNumber });
+              const tSnap = state.data?.rewindInfo?.turnSnapshots?.[tm.turnNumber];
+              const snapTag = tSnap?.hasExactSnapshot ? ' · ⏱' : (tSnap?.hasPartialSnapshot ? ' · ◷' : '');
+              return `<option value="${tm.turnNumber}" ${isSelected ? 'selected' : ''}>${esc(prefix)} · ${esc(tm.prompt)} (${esc(t('turnFilesUnit', { n: tm.fileCount }))}${snapTag})</option>`;
             }).join('')}
           </select>
-        </div>`
+          <button class="btn-rewind-turn ${isTurnRewindConfirming ? 'active' : ''}" id="btn-rewind-turn" title="${esc(turnSnapMeta?.hasExactSnapshot ? t('rewindTurnTipExact') : t('rewindTurnTipFallback'))}">
+            <span class="rewind-dot ${turnSnapMeta?.hasExactSnapshot ? 'exact' : ''}"></span>
+            <span>${esc(t('rewindTurnBtn'))}</span>
+          </button>
+        </div>
+        ${isTurnRewindConfirming ? `<div class="rewind-confirm-bar rounded">
+          <span class="rewind-confirm-text">${t('rewindTurnConfirm', { n: selectedTurnNum, count: turnView.totalFiles, mode: esc(snapHintText), overlap: esc(overlapWarning) })}</span>
+          <div class="row">
+            <button class="btn btn-ghost" id="btn-rewind-cancel" ${state.rewindBusy ? 'disabled' : ''}>${esc(t('cancel'))}</button>
+            <button class="btn btn-warn" id="btn-rewind-confirm" ${state.rewindBusy || state.loading ? 'disabled' : ''}>${esc(state.rewindBusy ? t('rewinding') : t('confirmRewind'))}</button>
+          </div>
+        </div>` : ''}`
       : '';
 
     chromeHost.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px">
       <div class="topbar">
         <div class="topbar-left">
-          <div class="ide-picker" title="${esc(selectedIdeObj ? `${selectedIdeObj.name} · ${selectedIdeObj.cliPath || selectedIdeObj.appPath || ''}` : '选择外部 IDE')}">
+          <div class="ide-picker" title="${esc(selectedIdeObj ? `${selectedIdeObj.name} · ${selectedIdeObj.cliPath || selectedIdeObj.appPath || ''}` : t('selectIdeTitle'))}">
             <span class="status-dot ${selectedDotCls}"></span>
-            <select class="ide-select" id="sel-ide" aria-label="选择目标 IDE">${ideOptionsHtml}</select>
+            <select class="ide-select" id="sel-ide" aria-label="${esc(t('selectIdeAria'))}">${ideOptionsHtml}</select>
           </div>
           <span class="branch-pill" title="${esc(state.workspace)}">${esc(repoName)}${diff?.branch ? ` · ${esc(diff.branch)}` : ''}</span>
         </div>
         <div class="topbar-actions">
-          <button class="icon-btn ${state.autoRefresh ? 'active' : ''}" id="btn-auto" title="${state.autoRefresh ? '自动轮询变更中（点击暂停）' : '自动轮询已暂停（点击开启）'}">
+          <button class="icon-btn ${state.autoRefresh ? 'active' : ''}" id="btn-auto" title="${esc(state.autoRefresh ? t('autoRefreshOn') : t('autoRefreshOff'))}">
             <span class="live-dot ${state.autoRefresh ? 'on' : ''}"></span>
           </button>
-          <button class="icon-btn ${state.showWsEditor ? 'active' : ''}" id="btn-toggle-ws" title="切换仓库路径">📁</button>
-          <button class="icon-btn ${state.showSettings ? 'active' : ''}" id="btn-toggle-settings" title="偏好设置与 IDE 模板">⚙</button>
-          <button class="icon-btn" id="btn-refresh" ${state.loading ? 'disabled' : ''} title="立即刷新">↻</button>
+          <button class="icon-btn ${state.showWsEditor ? 'active' : ''}" id="btn-toggle-ws" title="${esc(t('switchWsTitle'))}">📁</button>
+          <button class="icon-btn ${state.showSettings ? 'active' : ''}" id="btn-toggle-settings" title="${esc(t('settingsTitle'))}">⚙</button>
+          <button class="icon-btn" id="btn-refresh" ${state.loading ? 'disabled' : ''} title="${esc(t('refreshTitle'))}">↻</button>
         </div>
       </div>
 
@@ -1136,21 +1606,21 @@
         <div class="ws-bar">
           <input class="ws-input" id="ws-input" value="${esc(state.workspace)}" placeholder="/path/to/your/repo" list="ws-datalist" />
           <datalist id="ws-datalist">${recentWorkspaces.map((w) => `<option value="${esc(w)}"></option>`).join('')}</datalist>
-          <button class="btn btn-primary" id="btn-ws-apply">切换</button>
+          <button class="btn btn-primary" id="btn-ws-apply">${esc(t('switchBtn'))}</button>
         </div>
       </div>` : ''}
 
       <div class="scope-tabs">
-        <button class="scope-tab ${scopeInfo.scope === 'turn' ? 'active' : ''}" data-scope="turn" title="仅看本轮对话 Agent 刚改的代码">
-          <span>本轮改动</span>
+        <button class="scope-tab ${scopeInfo.scope === 'turn' ? 'active' : ''}" data-scope="turn" title="${esc(t('scopeTurnTitle'))}">
+          <span>${esc(t('scopeTurn'))}</span>
           <span class="scope-count">${turnCount}</span>
         </button>
-        <button class="scope-tab ${scopeInfo.scope === 'session' ? 'active' : ''}" data-scope="session" title="查看本次对话中 Agent 修改过的所有文件">
-          <span>本次对话</span>
+        <button class="scope-tab ${scopeInfo.scope === 'session' ? 'active' : ''}" data-scope="session" title="${esc(t('scopeSessionTitle'))}">
+          <span>${esc(t('scopeSession'))}</span>
           <span class="scope-count">${sessionCount}</span>
         </button>
-        <button class="scope-tab ${scopeInfo.scope === 'git' ? 'active' : ''}" data-scope="git" title="查看整个仓库当前的 Git 未提交 Diff">
-          <span>Git 变更</span>
+        <button class="scope-tab ${scopeInfo.scope === 'git' ? 'active' : ''}" data-scope="git" title="${esc(t('scopeGitTitle'))}">
+          <span>${esc(t('scopeGit'))}</span>
           <span class="scope-count">${gitCount}</span>
         </button>
       </div>
@@ -1192,10 +1662,15 @@
       });
     }
 
-    // Keep settingsDraft synced live on text inputs without re-rendering
+    // Keep settingsDraft & comment draft synced live on text inputs without losing work on async redraws
     rootEl.addEventListener('input', (e) => {
       const target = e.target;
-      if (!(target instanceof Element) || !state.settingsDraft) return;
+      if (!(target instanceof Element)) return;
+      if (target.id === 'comment-textarea' && state.commentTarget) {
+        state.commentTarget.draft = target.value;
+        return;
+      }
+      if (!state.settingsDraft) return;
       const cliKey = target.getAttribute('data-draft-cli');
       if (cliKey) {
         state.settingsDraft.customCliPaths[cliKey] = target.value;
@@ -1216,6 +1691,7 @@
       } else if (target.id === 'sel-turn') {
         state.selectedTurn = Number(target.value) || null;
         state.commentTarget = null;
+        state.rewindConfirm = null;
         state.etag = '';
         loadDiff({ force: true });
       }
@@ -1274,7 +1750,7 @@
         if (state.showSettings) {
           state.showSettings = false;
           state.settingsDraft = null;
-          renderChrome();
+          render();
         } else {
           openSettingsDrawer();
         }
@@ -1283,7 +1759,7 @@
       if (btn.id === 'btn-close-settings' || btn.id === 'btn-cancel-settings') {
         state.showSettings = false;
         state.settingsDraft = null;
-        renderChrome();
+        render();
         return;
       }
       if (btn.id === 'btn-toggle-cli-overrides') {
@@ -1303,11 +1779,12 @@
         state.settingsDraft = {
           defaultMode: 'cli',
           jetbrainsProjectArg: 'auto',
+          uiLang: 'auto',
           customCliPaths: clearedCli,
-          customIde: { enabled: false, name: '自定义 IDE', jumpCmd: '', diffCmd: '' },
+          customIde: { enabled: false, name: t('customIdeDefaultName'), jumpCmd: '', diffCmd: '' },
         };
-        renderChrome();
-        showToast({ ok: true, text: '已重置为默认配置，点击「保存设置」生效', cmd: '' }, { autoHideMs: 3000 });
+        render();
+        showToast({ ok: true, text: t('toastResetDone'), cmd: '' }, { autoHideMs: 3000 });
         return;
       }
       if (btn.id === 'btn-save-settings' && state.settingsDraft) {
@@ -1319,10 +1796,11 @@
         const payload = {
           defaultMode: draft.defaultMode,
           jetbrainsProjectArg: draft.jetbrainsProjectArg,
+          uiLang: draft.uiLang || 'auto',
           customCliPaths,
           customIde: {
             enabled: Boolean(draft.customIde.enabled),
-            name: (draft.customIde.name || '').trim() || '自定义 IDE',
+            name: (draft.customIde.name || '').trim() || t('customIdeDefaultName'),
             jumpCmd: (draft.customIde.jumpCmd || '').trim(),
             diffCmd: (draft.customIde.diffCmd || '').trim(),
           },
@@ -1331,6 +1809,7 @@
           const res = await apiPost('/api/prefs', payload);
           state.mode = payload.defaultMode;
           state.jetbrainsProjectArg = payload.jetbrainsProjectArg;
+          state.uiLang = payload.uiLang;
           state.showSettings = false;
           state.settingsDraft = null;
           if (state.data && res.ides) {
@@ -1340,17 +1819,24 @@
           }
           if (res.invalidCliPaths?.length) {
             showToast(
-              { ok: false, text: `设置已保存，但以下 CLI 路径不存在或不可执行: ${res.invalidCliPaths.join(', ')}`, cmd: '' },
+              { ok: false, text: t('toastSavedInvalidCli', { list: res.invalidCliPaths.join(', ') }), cmd: '' },
               { autoHideMs: 5500 },
             );
           } else {
-            showToast({ ok: true, text: '设置已保存并立即生效', cmd: '' }, { autoHideMs: 3000 });
+            showToast({ ok: true, text: t('toastSavedOk'), cmd: '' }, { autoHideMs: 3000 });
           }
           render();
           loadDiff({ force: true });
         } catch (err) {
-          showToast({ ok: false, text: `保存失败: ${err?.message || err}`, cmd: '' });
+          showToast({ ok: false, text: t('toastSaveFailed', { err: err?.message || err }), cmd: '' });
         }
+        return;
+      }
+
+      const setLang = btn.getAttribute('data-set-lang');
+      if (setLang && state.settingsDraft) {
+        state.settingsDraft.uiLang = setLang;
+        render();
         return;
       }
 
@@ -1391,11 +1877,13 @@
         state.expandedByUser.clear();
         state.openOutlines.clear();
         state.commentTarget = null;
+        state.rewindConfirm = null;
         renderFiles();
         return;
       }
       if (btn.id === 'btn-hide-noise') {
         state.hideNoise = !state.hideNoise;
+        state.rewindConfirm = null;
         renderFiles();
         return;
       }
@@ -1413,7 +1901,110 @@
       if (scopeAttr) {
         state.scope = scopeAttr;
         state.commentTarget = null;
+        state.rewindConfirm = null;
         render();
+        return;
+      }
+
+      if (btn.id === 'btn-rewind-turn') {
+        if (state.loading) return;
+        const tv = state.data?.turnView;
+        const turnNum = tv?.selectedTurn?.turnNumber;
+        if (!turnNum) return;
+        if (state.rewindConfirm && !state.rewindConfirm.relPath) {
+          state.rewindConfirm = null;
+        } else {
+          state.rewindConfirm = {
+            scope: 'turn',
+            turnNumber: turnNum,
+            relPath: '',
+            fileName: '',
+            fileCount: tv.totalFiles || 0,
+            hasExactSnapshot: Boolean(state.data?.rewindInfo?.turnSnapshots?.[turnNum]?.hasExactSnapshot),
+          };
+        }
+        render();
+        return;
+      }
+      if (btn.id === 'btn-rewind-cancel') {
+        state.rewindConfirm = null;
+        render();
+        return;
+      }
+      if (btn.id === 'btn-rewind-confirm') {
+        executeRewindConfirm();
+        return;
+      }
+
+      const undoId = btn.getAttribute('data-undo-rewind');
+      if (undoId) {
+        e.stopPropagation();
+        triggerUndoRewind(undoId);
+        return;
+      }
+
+      const rewindFilePath = btn.getAttribute('data-rewind-file');
+      if (rewindFilePath && renderCtx.scopeInfo) {
+        e.stopPropagation();
+        if (state.loading) return;
+        const f = renderCtx.fileByPath.get(rewindFilePath);
+        if (!f) return;
+        if (state.rewindConfirm && state.rewindConfirm.relPath === rewindFilePath) {
+          state.rewindConfirm = null;
+        } else {
+          const { name } = splitPathParts(f.path);
+          // Bind to the ACTUALLY RENDERED turnNumber (never state.selectedTurn while a turn-switch load is in flight!)
+          const renderedTurnNum = state.data?.turnView?.selectedTurn?.turnNumber || null;
+          state.rewindConfirm = {
+            scope: renderCtx.scopeInfo.scope,
+            turnNumber: renderCtx.scopeInfo.scope === 'turn' ? renderedTurnNum : null,
+            relPath: f.path,
+            fileName: name,
+            absPath: f.absPath,
+            fileCount: 1,
+          };
+        }
+        render();
+        return;
+      }
+
+      const impactPath = btn.getAttribute('data-impact-path');
+      if (impactPath) {
+        e.stopPropagation();
+        toggleImpactDrawer({
+          drawerId: btn.getAttribute('data-impact-drawer') || '',
+          relPath: impactPath,
+          symbolName: btn.getAttribute('data-impact-sym') || '',
+          className: btn.getAttribute('data-impact-cls') || '',
+          kind: btn.getAttribute('data-impact-kind') || '',
+          line: Number(btn.getAttribute('data-impact-line')) || 0,
+        });
+        return;
+      }
+
+      const impactCloseKey = btn.getAttribute('data-impact-close');
+      if (impactCloseKey) {
+        e.stopPropagation();
+        state.openImpacts.delete(impactCloseKey);
+        renderFiles();
+        return;
+      }
+
+      const impactSendKey = btn.getAttribute('data-impact-send');
+      if (impactSendKey) {
+        e.stopPropagation();
+        sendImpactToAgy(impactSendKey);
+        return;
+      }
+
+      const impactToggleImportsKey = btn.getAttribute('data-impact-toggle-imports');
+      if (impactToggleImportsKey) {
+        e.stopPropagation();
+        const entry = state.impactCache.get(impactToggleImportsKey);
+        if (entry) {
+          entry.showImports = !entry.showImports;
+          renderFiles();
+        }
         return;
       }
 
@@ -1477,7 +2068,7 @@
 
       const jumpFile = btn.getAttribute('data-jump-file');
       if (jumpFile) {
-        if (btn.classList.contains('diff-line') && hasActiveSelection()) return;
+        if ((btn.classList.contains('diff-line') || btn.classList.contains('impact-row')) && hasActiveSelection()) return;
         e.stopPropagation();
         triggerJump(
           jumpFile,

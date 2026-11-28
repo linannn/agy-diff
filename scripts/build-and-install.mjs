@@ -109,10 +109,19 @@ function installPlugin() {
   if (existsSync(join(ROOT, 'README.md'))) {
     cpSync(join(ROOT, 'README.md'), join(PLUGIN_DIR, 'README.md'));
   }
+  if (existsSync(join(ROOT, 'README.zh-CN.md'))) {
+    cpSync(join(ROOT, 'README.zh-CN.md'), join(PLUGIN_DIR, 'README.zh-CN.md'));
+  }
   if (existsSync(join(ROOT, 'LICENSE'))) {
     cpSync(join(ROOT, 'LICENSE'), join(PLUGIN_DIR, 'LICENSE'));
   }
   cpSync(join(ROOT, 'assets', 'logo.svg'), join(PLUGIN_DIR, 'assets', 'logo.svg'));
+  if (existsSync(join(ROOT, 'assets', 'screenshots'))) {
+    cpSync(join(ROOT, 'assets', 'screenshots'), join(PLUGIN_DIR, 'assets', 'screenshots'), {
+      recursive: true,
+      force: true,
+    });
+  }
   cpSync(join(ROOT, 'hooks', 'track-agent-edits.mjs'), join(PLUGIN_DIR, 'hooks', 'track-agent-edits.mjs'));
 
   // Copy built sidecar in-place into sidecars/diff_panel/ (NEVER rmSync the live dir,

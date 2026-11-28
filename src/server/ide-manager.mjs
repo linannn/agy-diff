@@ -902,12 +902,13 @@ export async function openDiffInIde({
     if (checkedOld.ok) headCandidates.push(checkedOld.relPath);
   }
 
-  let baseContent = '';
+  let baseContent = Buffer.alloc(0);
   let headExists = false;
   for (const gitRel of headCandidates) {
     try {
       const { stdout } = await execFileAsync('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', 'show', `HEAD:${gitRel}`], {
         cwd: repoRoot,
+        encoding: 'buffer',
         maxBuffer: 10 * 1024 * 1024,
         timeout: 5000,
       });
@@ -927,7 +928,7 @@ export async function openDiffInIde({
   const hash = createHash('sha1').update(`${repoRoot}:${safeRel}`).digest('hex').slice(0, 8);
   const safeBase = basename(safeRel).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]/g, '_') || 'file';
   const leftFile = join(cacheDir, `${headExists ? 'HEAD' : 'EMPTY'}-${hash}-${safeBase}`);
-  writeFileSync(leftFile, baseContent, { encoding: 'utf-8', mode: 0o600 });
+  writeFileSync(leftFile, baseContent, { mode: 0o600 });
 
   let rightFile = candidateRight;
   if (!rightExists) {

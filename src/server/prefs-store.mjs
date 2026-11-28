@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 
 const ALLOWED_MODES = new Set(['cli', 'url']);
 const ALLOWED_JB_ARGS = new Set(['auto', 'always', 'never']);
+const ALLOWED_UI_LANGS = new Set(['auto', 'zh', 'en']);
 export const ALLOWED_CLI_IDS = new Set([
   'vscode',
   'cursor',
@@ -47,6 +48,7 @@ const DEFAULT_PREFS = {
   workspaceIde: {}, // { [repoRoot]: 'vscode' | 'cursor' | 'idea' | ... }
   defaultMode: 'cli', // 'cli' | 'url'
   jetbrainsProjectArg: 'auto', // 'auto' | 'always' | 'never'
+  uiLang: 'auto', // 'auto' | 'zh' | 'en'
   autoRefresh: true,
   customCliPaths: {}, // { [ideId]: '/custom/path/to/bin' }
   customIde: {
@@ -102,6 +104,7 @@ export function loadPrefs() {
           jetbrainsProjectArg: ALLOWED_JB_ARGS.has(parsed.jetbrainsProjectArg)
             ? parsed.jetbrainsProjectArg
             : DEFAULT_PREFS.jetbrainsProjectArg,
+          uiLang: ALLOWED_UI_LANGS.has(parsed.uiLang) ? parsed.uiLang : DEFAULT_PREFS.uiLang,
           autoRefresh: typeof parsed.autoRefresh === 'boolean' ? parsed.autoRefresh : DEFAULT_PREFS.autoRefresh,
           workspaceIde: sanitizeStringMap(parsed.workspaceIde, { allowedValues: ALLOWED_IDE_IDS }),
           customCliPaths: sanitizeStringMap(parsed.customCliPaths, { allowedKeys: ALLOWED_CLI_IDS }),
@@ -144,6 +147,7 @@ export function savePrefs(patch) {
     jetbrainsProjectArg: ALLOWED_JB_ARGS.has(patch.jetbrainsProjectArg)
       ? patch.jetbrainsProjectArg
       : current.jetbrainsProjectArg,
+    uiLang: ALLOWED_UI_LANGS.has(patch.uiLang) ? patch.uiLang : current.uiLang,
     autoRefresh: typeof patch.autoRefresh === 'boolean' ? patch.autoRefresh : current.autoRefresh,
     workspaceIde: mergedWorkspaceIde,
     customCliPaths: mergedCustomCli,

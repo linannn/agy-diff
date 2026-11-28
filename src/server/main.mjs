@@ -4,8 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { analyzeWorkspaceDiff, getSingleFileDiff } from './diff-engine.mjs';
 import { detectIdes, invalidateIdeCache, isExecutable, jumpToIde, openDiffInIde, recommendIdeForWorkspace } from './ide-manager.mjs';
+import { analyzeSymbolImpact, invalidateImpactCache } from './impact-analyzer.mjs';
 import { canonicalizePath } from './path-safety.mjs';
 import { loadAgentEditsState, loadPrefs, rememberWorkspaceIde, savePrefs } from './prefs-store.mjs';
+import { getRewindInfo, rewindChanges, undoRewind } from './rewind-engine.mjs';
 import {
   buildSessionFallbackFiles,
   buildTurnView,
@@ -23,6 +25,16 @@ const STATIC_ROUTES = {
 // Small LRU caches so turn switches / settings saves hit cached fullDiff cleanly
 const fullDiffCache = new Map(); // `${workspace}:${diffEtag}` -> fullDiff
 const lastWorkspaceDiffEtag = new Map(); // workspace -> diffEtag
+
+function invalidateWorkspaceCaches(workspace) {
+  if (!workspace) return;
+  const wsCanon = canonicalizePath(workspace);
+  lastWorkspaceDiffEtag.delete(wsCanon);
+  for (const key of [...fullDiffCache.keys()]) {
+    if (key.startsWith(`${wsCanon}:`)) fullDiffCache.delete(key);
+  }
+  invalidateImpactCache(wsCanon);
+}
 
 function cacheFullDiff(workspace, diffObj) {
   if (!diffObj || !diffObj.ok || !diffObj.etag) return;
@@ -104,8 +116,9 @@ app.api('/api/diff', async (data) => {
 
   const ideSig = ides.map((i) => `${i.id}:${i.installed ? 1 : 0}${i.running ? 1 : 0}`).join(',');
   const repoForSig = diff.workspace || wsCanon;
-  const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}`;
-  const combinedEtag = `${diff.etag || 'none'}|${ideSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
+  const rewindInfo = getRewindInfo(convId, repoForSig);
+  const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}`;
+  const combinedEtag = `${diff.etag || 'none'}|${ideSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
 
   if (clientEtag && diff.unchanged && clientEtag === combinedEtag) {
     return {
@@ -181,6 +194,7 @@ app.api('/api/diff', async (data) => {
     prefs,
     diff: fullDiff,
     turnView,
+    rewindInfo,
     sessionView: {
       totalFiles: sessionFiles.length,
       totalAdded: sessionFiles.reduce((s, f) => s + (f.added || 0), 0),
@@ -266,6 +280,48 @@ app.api('/api/prefs', async (data) => {
     .map(([id]) => id);
   return { ok: true, prefs: saved, ides, invalidCliPaths };
 }, 'POST');
+
+app.api('/api/rewind', async (data) => {
+  const workspace = String(data.workspace || '').trim();
+  if (!workspace) return jsonError('缺少 workspace 参数', 400);
+  const convId = String(app.config?.conversationId || data.conversationId || '').trim();
+  const res = await rewindChanges({
+    workspace,
+    scope: String(data.scope || 'turn').trim(),
+    conversationId: convId,
+    turnNumber: data.turnNumber ? Number(data.turnNumber) : null,
+    relPath: String(data.relPath || '').trim(),
+  });
+  if (res.ok) invalidateWorkspaceCaches(workspace);
+  return res;
+}, 'POST');
+
+app.api('/api/rewind-undo', async (data) => {
+  const workspace = String(data.workspace || '').trim();
+  const undoId = String(data.undoId || '').trim();
+  if (!workspace || !undoId) return jsonError('缺少 workspace 或 undoId 参数', 400);
+  const res = await undoRewind({ workspace, undoId });
+  if (res.ok) invalidateWorkspaceCaches(workspace);
+  return res;
+}, 'POST');
+
+app.api('/api/impact', async (data) => {
+  const workspace = String(data.workspace || '').trim();
+  const symbolName = String(data.symbol || '').trim();
+  if (!workspace || !symbolName) {
+    return jsonError('缺少 workspace 或 symbol 参数', 400);
+  }
+  const wsCanon = canonicalizePath(workspace);
+  return analyzeSymbolImpact({
+    workspace,
+    relPath: String(data.path || '').trim(),
+    symbolName,
+    className: String(data.className || '').trim(),
+    kind: String(data.kind || '').trim(),
+    defLine: data.line ? Number(data.line) : 0,
+    diffEtag: lastWorkspaceDiffEtag.get(wsCanon) || '',
+  });
+}, 'GET');
 
 console.log('[agy-diff] sidecar starting');
 app.run();

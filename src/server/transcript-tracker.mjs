@@ -305,8 +305,10 @@ function processTranscriptLine(line, parserState) {
       const callId = tc?.id || tc?.call_id || '';
       if (name === 'edit_file') {
         const rawPath = String(unquoteArg(args.Path || args.path || args.TargetFile) || '').trim();
-        const target = String(unquoteArg(args.Target) ?? '').slice(0, MAX_OP_TEXT_LEN);
-        const replacement = String(unquoteArg(args.Replacement) ?? '').slice(0, MAX_OP_TEXT_LEN);
+        const rawTarget = String(unquoteArg(args.Target) ?? '');
+        const rawReplacement = String(unquoteArg(args.Replacement) ?? '');
+        const target = rawTarget.slice(0, MAX_OP_TEXT_LEN);
+        const replacement = rawReplacement.slice(0, MAX_OP_TEXT_LEN);
         if (rawPath && isAbsolute(rawPath)) {
           const absPath = canonicalizePath(rawPath);
           const op = {
@@ -316,6 +318,8 @@ function processTranscriptLine(line, parserState) {
             rawPath,
             target,
             replacement,
+            targetTruncated: rawTarget.length > MAX_OP_TEXT_LEN,
+            replacementTruncated: rawReplacement.length > MAX_OP_TEXT_LEN,
             startLineHint: null,
             resolved: false,
             failed: false,
@@ -326,7 +330,8 @@ function processTranscriptLine(line, parserState) {
         }
       } else if (name === 'write_file') {
         const rawPath = String(unquoteArg(args.Path || args.path) || '').trim();
-        const content = String(unquoteArg(args.Content) ?? '').slice(0, MAX_OP_TEXT_LEN);
+        const rawContent = String(unquoteArg(args.Content) ?? '');
+        const content = rawContent.slice(0, MAX_OP_TEXT_LEN);
         const overwrite = unquoteArg(args.Overwrite) === true;
         const append = unquoteArg(args.Append) === true;
         if (rawPath && isAbsolute(rawPath)) {
@@ -337,6 +342,7 @@ function processTranscriptLine(line, parserState) {
             absPath,
             rawPath,
             content,
+            contentTruncated: rawContent.length > MAX_OP_TEXT_LEN,
             overwrite,
             append,
             startLineHint: append ? null : 1,

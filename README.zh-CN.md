@@ -4,7 +4,7 @@
 
 # Agy Diff
 
-**面向 Google Antigravity 的三视图彩色 Diff 审阅、多语言 Tree-sitter AST 函数导航与外部 IDE 一键跳转插件**
+**面向 Google Antigravity 的三视图彩色 Diff 审阅、轮次时光机回滚、Tree-sitter AST 影响面分析与外部 IDE 一键跳转插件**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](#支持的编辑器与跨平台兼容)
@@ -20,9 +20,15 @@
 
 - **三层变更视图**：一键切换 **本轮改动**（按对话轮次精准回放 Agent 刚改的代码）、**本次对话**（当前会话改过的所有文件，已提交改动也会完整保留）与 **Git 变更**（工作区与暂存区完整 Diff）。
 - **Shiki 双主题语法高亮（VS Code TextMate 引擎）**：内置 `github-light-default` / `github-dark-default` 双主题与 **19 种语言**，自动随 Antigravity 明暗主题切换；新旧变更行分通道高亮，防止未闭合注释/模板字符串跨行串色。
-- **Tree-sitter WASM 内联函数头**：覆盖 TS/TSX/JS（含 React `memo`/`forwardRef`、类箭头属性、生成器函数）、Python（含 `@decorator`）、Java / Kotlin、Go（含泛型 receiver）、Rust；函数名直接内联在 Diff Hunk 顶部与跨函数分割条中，也可按需展开单文件「大纲」。
-- **单行极简卡片 & 窄侧栏优化（~380px）**：
-  - 单行文件头（`文件名  目录  +14 -3  ↗`），悬停右侧渐变浮现 `ƒN  预览  Diff  打开 ↗` 且零文字抖动；
+- **Tree-sitter WASM 内联函数头 + 调用影响面分析**：
+  - 覆盖 TS/TSX/JS（含 React `memo`/`forwardRef`、类箭头属性、生成器函数）、Python（含 `@decorator`）、Java / Kotlin、Go（含泛型 receiver）、Rust；函数名直接内联在 Diff Hunk 顶部与跨函数分割条中。
+  - 点击任意变更函数旁的 **`影响`** 按钮，通过 `git grep` + Tree-sitter AST 语义过滤（自动剔除注释/字符串误报）秒级定位全仓上游调用方，解析外层调用方法、自动区分「业务调用 vs 测试覆盖」，点任意调用方直跳 IDE，或一键 **发给 Agy** 补单测与回归检查。
+- **时光机回滚（Rewind + 一键撤销安全网）**：
+  - 通过 `PreToolUse` Hook 在 Agent 每次落盘前无感保存内容寻址快照（旧轮次支持安全反向补丁，Git 视图支持单文件恢复 `HEAD`）。
+  - 支持 **整轮回滚（回滚本轮）** 与 **单文件撤回（↺）**；每次回滚前自动备份当前现场，支持底栏 **一键撤销回滚** 与 **告知 Agy** 换方案重试。
+- **单行极简卡片、中英双语 & 窄侧栏优化（~380px）**：
+  - 自动按系统语言切换 **简体中文 / English** 界面（偏好设置中支持 `自动` / `中文` / `English` 实时预览与切换）；
+  - 单行文件头（`文件名  目录  +14 -3  ↗`），悬停右侧渐变浮现 `ƒN  ↺  预览  Diff  打开 ↗` 且零文字抖动；
   - 吸顶左侧行号槽与 `+` 批注按钮、完整中文拼音 IME 搜索、拖拽框选不误跳 IDE、零抖动底部浮层提示。
 - **多编辑器精准跳转 + 原生左右 Diff + Agy 闭环**：
   - 自动探测本机已安装与运行中的编辑器（只展示你真正安装的编辑器），按仓库语言智能推荐并记住每仓偏好；
@@ -33,9 +39,11 @@
 ## 界面预览
 
 <p align="center">
-  <img src="./assets/screenshots/diff-dark.png" width="340" alt="单行文件头、Shiki 语法高亮与内联 Tree-sitter 函数分割条" />
-  &nbsp;&nbsp;
-  <img src="./assets/screenshots/settings-dark.png" width="340" alt="紧凑渐进式偏好设置面板与 12 款内置编辑器探测" />
+  <img src="./assets/screenshots/diff-dark.png" width="265" alt="单行文件头、Shiki 语法高亮与内联 Tree-sitter 函数分割条" />
+  &nbsp;
+  <img src="./assets/screenshots/impact-dark.png" width="265" alt="内联 Tree-sitter AST 调用影响面抽屉与单测覆盖提示" />
+  &nbsp;
+  <img src="./assets/screenshots/settings-dark.png" width="265" alt="紧凑渐进式偏好设置面板与 12 款内置编辑器探测" />
 </p>
 
 ---
