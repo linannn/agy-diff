@@ -1,0 +1,131 @@
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const ROOT = dirname(__dirname);
+const SIDECAR_OUT = join(ROOT, 'sidecars', 'diff_panel');
+const PLUGIN_DIR = join(homedir(), '.gemini', 'config', 'plugins', 'agy-diff');
+const PKG_VERSION = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf-8')).version || '1.5.0';
+
+const WASM_GRAMMARS = [
+  'tree-sitter-java.wasm',
+  'tree-sitter-kotlin.wasm',
+  'tree-sitter-typescript.wasm',
+  'tree-sitter-tsx.wasm',
+  'tree-sitter-javascript.wasm',
+  'tree-sitter-go.wasm',
+  'tree-sitter-python.wasm',
+  'tree-sitter-rust.wasm',
+];
+
+async function buildBundle() {
+  mkdirSync(join(SIDECAR_OUT, 'wasm'), { recursive: true });
+
+  // 1. Bundle frontend into classic minified IIFE (required for Antigravity sidecar iframe CSP/CORS)
+  await esbuild.build({
+    entryPoints: [join(ROOT, 'src', 'web', 'app.js')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: ['es2022'],
+    minify: true,
+    outfile: join(SIDECAR_OUT, 'app.js'),
+  });
+
+  // 2. Bundle backend into single minified ESM file (keep sidecar_sdk external — injected by Antigravity runtime)
+  await esbuild.build({
+    entryPoints: [join(ROOT, 'src', 'server', 'main.mjs')],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node20'],
+    minify: true,
+    external: ['sidecar_sdk'],
+    outfile: join(SIDECAR_OUT, 'main.mjs'),
+    banner: {
+      js: `import { createRequire as __createRequire } from 'node:module'; import { fileURLToPath as __fileURLToPath } from 'node:url'; import { dirname as __pathDirname } from 'node:path'; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __pathDirname(__filename);`,
+    },
+  });
+
+  // 3. Copy static HTML, CSS, sidecar.json, package.json into root sidecars/diff_panel/
+  cpSync(join(ROOT, 'src', 'web', 'index.html'), join(SIDECAR_OUT, 'index.html'));
+  cpSync(join(ROOT, 'src', 'web', 'styles.css'), join(SIDECAR_OUT, 'styles.css'));
+  cpSync(join(ROOT, 'src', 'sidecar', 'sidecar.json'), join(SIDECAR_OUT, 'sidecar.json'));
+  writeFileSync(
+    join(SIDECAR_OUT, 'package.json'),
+    JSON.stringify({ name: 'diff_panel', version: PKG_VERSION, type: 'module' }, null, 2) + '\n',
+    'utf-8',
+  );
+
+  // 4. Copy Tree-sitter core WASM + language grammars (fail loudly if any is missing)
+  const coreWasm = join(ROOT, 'node_modules', 'web-tree-sitter', 'tree-sitter.wasm');
+  if (!existsSync(coreWasm)) {
+    throw new Error(`Missing core Tree-sitter WASM: ${coreWasm}`);
+  }
+  const copyWasm = (src, dest) => {
+    cpSync(src, dest);
+    if (process.platform !== 'win32') chmodSync(dest, 0o644);
+  };
+  copyWasm(coreWasm, join(SIDECAR_OUT, 'wasm', 'tree-sitter.wasm'));
+  let copiedCount = 0;
+  for (const name of WASM_GRAMMARS) {
+    const src = join(ROOT, 'node_modules', 'tree-sitter-wasms', 'out', name);
+    if (!existsSync(src)) {
+      throw new Error(`Missing Tree-sitter grammar WASM: ${src}`);
+    }
+    copyWasm(src, join(SIDECAR_OUT, 'wasm', name));
+    copiedCount++;
+  }
+
+  // 5. Keep root plugin.json version synced with package.json (preserving author/repository/homepage edits)
+  const rootManifestPath = join(ROOT, 'plugin.json');
+  if (existsSync(rootManifestPath)) {
+    const manifest = JSON.parse(readFileSync(rootManifestPath, 'utf-8'));
+    if (manifest.version !== PKG_VERSION) {
+      manifest.version = PKG_VERSION;
+      writeFileSync(rootManifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf-8');
+    }
+  }
+
+  // Ensure hook executable permission on POSIX
+  const hookPath = join(ROOT, 'hooks', 'track-agent-edits.mjs');
+  if (existsSync(hookPath) && process.platform !== 'win32') {
+    chmodSync(hookPath, 0o755);
+  }
+
+  console.log(`[build] built sidecars/diff_panel v${PKG_VERSION} with ${copiedCount} Tree-sitter WASM grammars`);
+}
+
+function installPlugin() {
+  mkdirSync(join(PLUGIN_DIR, 'assets'), { recursive: true });
+  mkdirSync(join(PLUGIN_DIR, 'hooks'), { recursive: true });
+  mkdirSync(join(PLUGIN_DIR, 'sidecars', 'diff_panel'), { recursive: true });
+
+  cpSync(join(ROOT, 'plugin.json'), join(PLUGIN_DIR, 'plugin.json'));
+  cpSync(join(ROOT, 'hooks.json'), join(PLUGIN_DIR, 'hooks.json'));
+  if (existsSync(join(ROOT, 'README.md'))) {
+    cpSync(join(ROOT, 'README.md'), join(PLUGIN_DIR, 'README.md'));
+  }
+  if (existsSync(join(ROOT, 'LICENSE'))) {
+    cpSync(join(ROOT, 'LICENSE'), join(PLUGIN_DIR, 'LICENSE'));
+  }
+  cpSync(join(ROOT, 'assets', 'logo.svg'), join(PLUGIN_DIR, 'assets', 'logo.svg'));
+  cpSync(join(ROOT, 'hooks', 'track-agent-edits.mjs'), join(PLUGIN_DIR, 'hooks', 'track-agent-edits.mjs'));
+
+  // Copy built sidecar in-place into sidecars/diff_panel/ (NEVER rmSync the live dir,
+  // or an already-running sidecar process keeps an unlinked cwd inode!)
+  cpSync(SIDECAR_OUT, join(PLUGIN_DIR, 'sidecars', 'diff_panel'), {
+    recursive: true,
+    force: true,
+  });
+
+  console.log(`[install] installed plugin v${PKG_VERSION} to ${PLUGIN_DIR}`);
+}
+
+await buildBundle();
+if (process.argv.includes('--install')) {
+  installPlugin();
+}

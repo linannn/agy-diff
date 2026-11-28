@@ -1,0 +1,950 @@
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { extractAstSymbols } from './ast-parser.mjs';
+import { highlightHunks } from './highlighter.mjs';
+import { annotateHunksWithSymbols } from './hunk-annotator.mjs';
+import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.mjs';
+
+const ID_RE = /^[0-9a-f-]{8,}$/i;
+const MAX_CACHED_CONVERSATIONS = 8;
+const MAX_OP_TEXT_LEN = 128 * 1024;
+const TAIL_CHUNK_BYTES = 2 * 1024 * 1024;
+const transcriptCache = new Map(); // convId -> incremental byte-safe parser state
+
+const TOOL_ERROR_PREFIX_RE = /^(?:Error|Failed|Cannot|Unable|Invalid|Permission denied)\b/i;
+const TOOL_ERROR_BODY_RE = /(?:target not found|does not exist|already exists|not found in file|no match|failed to edit|failed to write)/i;
+const EDIT_OK_RE = /Made \d+ replacements? in (.+?) starting at line (\d+)/;
+const WRITE_OK_RE = /^(?:Created|Updated|Wrote|Appended|Overwrote)\b/i;
+
+function splitTextLines(content) {
+  const s = String(content ?? '');
+  if (!s) return [];
+  const trimmed = s.endsWith('\r\n') ? s.slice(0, -2) : (s.endsWith('\n') ? s.slice(0, -1) : s);
+  return trimmed.split(/\r?\n/);
+}
+
+function findAppDataDirs() {
+  const dirs = [];
+  if (process.env.ANTIGRAVITY_APP_DATA_DIR && existsSync(join(process.env.ANTIGRAVITY_APP_DATA_DIR, 'brain'))) {
+    dirs.push(process.env.ANTIGRAVITY_APP_DATA_DIR);
+  }
+  const execData = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (execData) {
+    for (let d = execData; d !== dirname(d); d = dirname(d)) {
+      if (basename(d) === 'sidecar_data') {
+        const appData = dirname(d);
+        if (existsSync(join(appData, 'brain')) && !dirs.includes(appData)) dirs.push(appData);
+        break;
+      }
+    }
+  }
+  const fallback = join(homedir(), '.gemini', 'antigravity');
+  if (existsSync(join(fallback, 'brain')) && !dirs.includes(fallback)) {
+    dirs.push(fallback);
+  }
+  return dirs;
+}
+
+function locateTranscriptFile(conversationId) {
+  if (!conversationId || !ID_RE.test(conversationId)) return null;
+  for (const appData of findAppDataDirs()) {
+    const logsDir = join(appData, 'brain', conversationId, '.system_generated', 'logs');
+    const fullPath = join(logsDir, 'transcript_full.jsonl');
+    if (existsSync(fullPath)) return fullPath;
+    const compactPath = join(logsDir, 'transcript.jsonl');
+    if (existsSync(compactPath)) return compactPath;
+  }
+  return null;
+}
+
+function unquoteArg(val) {
+  if (typeof val !== 'string') return val;
+  if ((val.startsWith('"') && val.endsWith('"')) || val === 'true' || val === 'false' || val === 'null' || /^-?\d+$/.test(val)) {
+    try {
+      return JSON.parse(val);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function extractUserPromptSnippet(content) {
+  const raw = String(content || '');
+  const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(raw);
+  const text = (m ? m[1] : raw).replace(/\s+/g, ' ').trim();
+  return text.length > 48 ? `${text.slice(0, 47)}…` : text;
+}
+
+/**
+ * Compact LCS line diff between oldLines and newLines with 2 lines of context.
+ * Trims common prefix & suffix FIRST so small edits inside large blocks still run exact LCS.
+ */
+export function buildHunkFromReplacement(targetText, replacementText, startLine = 1) {
+  const oldLines = targetText === '' ? [] : String(targetText).split(/\r?\n/);
+  const newLines = replacementText === '' ? [] : String(replacementText).split(/\r?\n/);
+
+  let pre = 0;
+  while (pre < oldLines.length && pre < newLines.length && oldLines[pre] === newLines[pre]) pre++;
+  let suf = 0;
+  while (
+    suf < oldLines.length - pre
+    && suf < newLines.length - pre
+    && oldLines[oldLines.length - 1 - suf] === newLines[newLines.length - 1 - suf]
+  ) {
+    suf++;
+  }
+
+  const midOld = oldLines.slice(pre, oldLines.length - suf);
+  const midNew = newLines.slice(pre, newLines.length - suf);
+
+  const ops = [];
+  for (let k = 0; k < pre; k++) ops.push({ type: 'ctx', text: oldLines[k] });
+
+  if (midOld.length > 0 && midNew.length > 0 && midOld.length * midNew.length <= 40000) {
+    const n = midOld.length;
+    const m = midNew.length;
+    const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        if (midOld[i] === midNew[j]) dp[i][j] = dp[i + 1][j + 1] + 1;
+        else dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midOld[i] === midNew[j]) {
+        ops.push({ type: 'ctx', text: midOld[i] });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: 'del', text: midOld[i] });
+        i++;
+      } else {
+        ops.push({ type: 'add', text: midNew[j] });
+        j++;
+      }
+    }
+    while (i < n) ops.push({ type: 'del', text: midOld[i++] });
+    while (j < m) ops.push({ type: 'add', text: midNew[j++] });
+  } else {
+    for (const t of midOld) ops.push({ type: 'del', text: t });
+    for (const t of midNew) ops.push({ type: 'add', text: t });
+  }
+
+  for (let k = oldLines.length - suf; k < oldLines.length; k++) ops.push({ type: 'ctx', text: oldLines[k] });
+
+  let oldLn = startLine;
+  let newLn = startLine;
+  const numbered = ops.map((op) => {
+    if (op.type === 'ctx') {
+      const row = { type: 'ctx', oldLine: oldLn, newLine: newLn, text: op.text };
+      oldLn++;
+      newLn++;
+      return row;
+    }
+    if (op.type === 'del') {
+      const row = { type: 'del', oldLine: oldLn, newLine: null, anchorNewLine: Math.max(1, newLn), text: op.text };
+      oldLn++;
+      return row;
+    }
+    const row = { type: 'add', oldLine: null, newLine: newLn, text: op.text };
+    newLn++;
+    return row;
+  });
+
+  const changedIndices = [];
+  for (let idx = 0; idx < numbered.length; idx++) {
+    if (numbered[idx].type !== 'ctx') changedIndices.push(idx);
+  }
+  if (changedIndices.length === 0) return [];
+
+  const hunks = [];
+  const CONTEXT = 2;
+  let groupStart = Math.max(0, changedIndices[0] - CONTEXT);
+  let groupEnd = Math.min(numbered.length - 1, changedIndices[0] + CONTEXT);
+
+  for (let k = 1; k < changedIndices.length; k++) {
+    const idx = changedIndices[k];
+    if (idx - CONTEXT <= groupEnd + 1) {
+      groupEnd = Math.min(numbered.length - 1, idx + CONTEXT);
+    } else {
+      hunks.push(numbered.slice(groupStart, groupEnd + 1));
+      groupStart = Math.max(0, idx - CONTEXT);
+      groupEnd = Math.min(numbered.length - 1, idx + CONTEXT);
+    }
+  }
+  hunks.push(numbered.slice(groupStart, groupEnd + 1));
+
+  return hunks.map((lines) => {
+    const firstOld = lines.find((l) => l.oldLine != null)?.oldLine ?? startLine;
+    const firstNew = lines.find((l) => l.newLine != null)?.newLine ?? startLine;
+    const oldCount = lines.filter((l) => l.type !== 'add').length;
+    const newCount = lines.filter((l) => l.type !== 'del').length;
+    return {
+      header: `@@ -${firstOld},${oldCount} +${firstNew},${newCount} @@`,
+      oldStart: firstOld,
+      newStart: firstNew,
+      lines,
+    };
+  });
+}
+
+function lineNumberAtIndex(text, idx) {
+  let line = 1;
+  for (let i = 0; i < idx; i++) {
+    if (text.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+
+/**
+ * Finds the line number of `needle` inside `fileText` (normalizing CRLF -> LF).
+ * When `hintLine` is provided, picks the occurrence nearest to `hintLine`.
+ */
+function findLineInCurrentFile(fileText, needle, hintLine = null) {
+  if (!fileText || !needle) return hintLine || null;
+  const hay = String(fileText).replace(/\r\n/g, '\n');
+  const ned = String(needle).replace(/\r\n/g, '\n');
+
+  const findNearest = (sub) => {
+    if (!sub) return null;
+    const matches = [];
+    let pos = 0;
+    while (matches.length < 32) {
+      const idx = hay.indexOf(sub, pos);
+      if (idx < 0) break;
+      matches.push(lineNumberAtIndex(hay, idx));
+      pos = idx + Math.max(1, sub.length);
+    }
+    if (matches.length === 0) return null;
+    if (!hintLine || matches.length === 1) return matches[0];
+    let best = matches[0];
+    let bestDist = Math.abs(best - hintLine);
+    for (let i = 1; i < matches.length; i++) {
+      const d = Math.abs(matches[i] - hintLine);
+      if (d < bestDist) {
+        best = matches[i];
+        bestDist = d;
+      }
+    }
+    return best;
+  };
+
+  const exact = findNearest(ned);
+  if (exact) return exact;
+  if (hintLine) return hintLine;
+
+  const nedLines = ned.split('\n');
+  const firstIdx = nedLines.findIndex((l) => l.trim().length >= 8);
+  if (firstIdx < 0) return null;
+  const found = findNearest(nedLines[firstIdx]);
+  return found ? Math.max(1, found - firstIdx) : null;
+}
+
+function fileStemOf(relPath) {
+  const base = basename(relPath);
+  const dot = base.lastIndexOf('.');
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+
+function isInsideRoot(rootCanon, absPath) {
+  if (!rootCanon || !absPath) return false;
+  const rel = relative(rootCanon, canonicalizePath(absPath));
+  return isStrictSubpath(rel);
+}
+
+function processTranscriptLine(line, parserState) {
+  if (!line || !line.trim()) return;
+  if (
+    !line.includes('"USER_INPUT"')
+    && !line.includes('"PLANNER_RESPONSE"')
+    && !line.includes('"GENERIC"')
+  ) {
+    return;
+  }
+
+  let step;
+  try {
+    step = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  if (step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT') {
+    parserState.turnCounter++;
+    parserState.currentTurn = {
+      turnNumber: parserState.turnCounter,
+      prompt: extractUserPromptSnippet(step.content),
+      createdAt: step.created_at || '',
+      ops: [],
+    };
+    parserState.allTurns.push(parserState.currentTurn);
+    parserState.pendingEditOps = [];
+    return;
+  }
+
+  if (!parserState.currentTurn) {
+    parserState.turnCounter = 1;
+    parserState.currentTurn = {
+      turnNumber: 1,
+      prompt: '当前对话',
+      createdAt: step.created_at || '',
+      ops: [],
+    };
+    parserState.allTurns.push(parserState.currentTurn);
+  }
+
+  if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
+    parserState.pendingEditOps = [];
+    for (const tc of step.tool_calls) {
+      const name = tc?.name;
+      const args = tc?.args || {};
+      const callId = tc?.id || tc?.call_id || '';
+      if (name === 'edit_file') {
+        const rawPath = String(unquoteArg(args.Path || args.path || args.TargetFile) || '').trim();
+        const target = String(unquoteArg(args.Target) ?? '').slice(0, MAX_OP_TEXT_LEN);
+        const replacement = String(unquoteArg(args.Replacement) ?? '').slice(0, MAX_OP_TEXT_LEN);
+        if (rawPath && isAbsolute(rawPath)) {
+          const absPath = canonicalizePath(rawPath);
+          const op = {
+            callId,
+            tool: 'edit_file',
+            absPath,
+            rawPath,
+            target,
+            replacement,
+            startLineHint: null,
+            resolved: false,
+            failed: false,
+            createdAt: step.created_at || '',
+          };
+          parserState.currentTurn.ops.push(op);
+          parserState.pendingEditOps.push(op);
+        }
+      } else if (name === 'write_file') {
+        const rawPath = String(unquoteArg(args.Path || args.path) || '').trim();
+        const content = String(unquoteArg(args.Content) ?? '').slice(0, MAX_OP_TEXT_LEN);
+        const overwrite = unquoteArg(args.Overwrite) === true;
+        const append = unquoteArg(args.Append) === true;
+        if (rawPath && isAbsolute(rawPath)) {
+          const absPath = canonicalizePath(rawPath);
+          const op = {
+            callId,
+            tool: 'write_file',
+            absPath,
+            rawPath,
+            content,
+            overwrite,
+            append,
+            startLineHint: append ? null : 1,
+            resolved: false,
+            failed: false,
+            createdAt: step.created_at || '',
+          };
+          parserState.currentTurn.ops.push(op);
+          parserState.pendingEditOps.push(op);
+        }
+      }
+    }
+    return;
+  }
+
+  if (step.type === 'GENERIC' && parserState.pendingEditOps.length > 0) {
+    const content = typeof step.content === 'string' ? step.content : '';
+    const trimmed = content.trim();
+    const stepCallId = step.tool_call_id || step.call_id || '';
+    const anyOpHasCallId = parserState.pendingEditOps.some((op) => Boolean(op.callId));
+
+    const matchPending = (pathHint = '', { allowFifo = true } = {}) => {
+      if (stepCallId) {
+        const byId = parserState.pendingEditOps.find((op) => !op.resolved && op.callId === stepCallId);
+        if (byId) return byId;
+        // Never fall through to a DIFFERENT tool_call_id when parallel calls carry IDs!
+        if (anyOpHasCallId) return null;
+      }
+      if (pathHint) {
+        const canonHint = canonicalizePath(pathHint);
+        const byPath = parserState.pendingEditOps.find(
+          (op) => !op.resolved && (op.absPath === canonHint || op.rawPath === pathHint),
+        );
+        if (byPath) return byPath;
+      }
+      if (!allowFifo) return null;
+      return parserState.pendingEditOps.find((op) => !op.resolved) || null;
+    };
+
+    // 1. Check explicit success patterns BEFORE error patterns
+    const editOk = EDIT_OK_RE.exec(content);
+    if (editOk) {
+      const matchedPath = editOk[1].trim();
+      const lineNum = Number(editOk[2]);
+      const targetOp = matchPending(matchedPath);
+      if (targetOp) {
+        if (Number.isFinite(lineNum) && lineNum > 0) targetOp.startLineHint = lineNum;
+        targetOp.resolved = true;
+      }
+      return;
+    }
+
+    if (WRITE_OK_RE.test(trimmed)) {
+      const targetOp = matchPending('', { allowFifo: !stepCallId || !anyOpHasCallId });
+      if (targetOp) targetOp.resolved = true;
+      return;
+    }
+
+    // 2. Check errors — scoped strictly to matching callId or explicit path/short error message
+    const explicitErrFlag = step.is_error === true || step.status === 'error';
+    const looksLikeShortError = trimmed.length > 0
+      && trimmed.length <= 400
+      && (TOOL_ERROR_PREFIX_RE.test(trimmed) || TOOL_ERROR_BODY_RE.test(trimmed));
+
+    if (explicitErrFlag || looksLikeShortError) {
+      if (stepCallId && anyOpHasCallId) {
+        const byId = parserState.pendingEditOps.find((op) => !op.resolved && op.callId === stepCallId);
+        if (byId) {
+          byId.failed = true;
+          byId.resolved = true;
+        }
+        return;
+      }
+      // Without matching callId, only mark an op failed if its path appears in the error text
+      const pathMatch = parserState.pendingEditOps.find(
+        (op) => !op.resolved && (content.includes(op.rawPath) || content.includes(op.absPath)),
+      );
+      if (pathMatch) {
+        pathMatch.failed = true;
+        pathMatch.resolved = true;
+      } else if (explicitErrFlag && !anyOpHasCallId) {
+        const nextOp = parserState.pendingEditOps.find((op) => !op.resolved);
+        if (nextOp) {
+          nextOp.failed = true;
+          nextOp.resolved = true;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Incrementally parses a conversation's transcript_full.jsonl (or transcript.jsonl)
+ * using byte-level 0x0a line framing so multi-byte UTF-8 characters (e.g. Chinese) are
+ * NEVER corrupted across chunk boundaries, short reads loop to completion, and inode
+ * changes reset cleanly.
+ */
+export function parseConversationTurns(conversationId) {
+  const filePath = locateTranscriptFile(conversationId);
+  if (!filePath) return { found: false, etag: 'none', turns: [] };
+
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch {
+    return { found: false, etag: 'none', turns: [] };
+  }
+
+  let cached = transcriptCache.get(conversationId);
+  const expectedKey = `${filePath}:${st.ino}:${st.mtimeMs}:${st.size}`;
+  if (cached && cached.key === expectedKey) {
+    return cached.parsed;
+  }
+
+  const canTail = Boolean(
+    cached
+    && cached.filePath === filePath
+    && cached.ino === st.ino
+    && st.size >= cached.offset,
+  );
+
+  const parserState = canTail
+    ? cached
+    : {
+        filePath,
+        ino: st.ino,
+        key: '',
+        offset: 0,
+        remainderBuf: Buffer.alloc(0),
+        allTurns: [],
+        currentTurn: null,
+        turnCounter: 0,
+        pendingEditOps: [],
+        parsed: null,
+      };
+
+  const bytesToRead = st.size - parserState.offset;
+  if (bytesToRead > 0) {
+    const chunkBuf = Buffer.allocUnsafe(Math.min(TAIL_CHUNK_BYTES, bytesToRead));
+    const fd = openSync(filePath, 'r');
+    try {
+      let remaining = bytesToRead;
+      while (remaining > 0) {
+        const want = Math.min(chunkBuf.length, remaining);
+        const n = readSync(fd, chunkBuf, 0, want, parserState.offset);
+        if (n <= 0) break;
+        parserState.offset += n;
+        remaining -= n;
+
+        const slice = chunkBuf.subarray(0, n);
+        const combined = parserState.remainderBuf.length > 0
+          ? Buffer.concat([parserState.remainderBuf, slice])
+          : slice;
+
+        let lineStart = 0;
+        for (let i = 0; i < combined.length; i++) {
+          if (combined[i] === 0x0a) {
+            const lineBuf = combined.subarray(lineStart, i);
+            if (lineBuf.length > 0) {
+              processTranscriptLine(lineBuf.toString('utf-8'), parserState);
+            }
+            lineStart = i + 1;
+          }
+        }
+        const tail = combined.subarray(lineStart);
+        parserState.remainderBuf = tail.length > 0 ? Buffer.from(tail) : Buffer.alloc(0);
+      }
+    } finally {
+      closeSync(fd);
+    }
+
+    // Consume trailing non-newline-terminated line only if it is already valid complete UTF-8 JSON
+    if (parserState.remainderBuf.length > 0) {
+      const lastNonWs = parserState.remainderBuf.toString('utf-8').trim();
+      if (lastNonWs.endsWith('}') && !lastNonWs.includes('\uFFFD')) {
+        try {
+          JSON.parse(lastNonWs);
+          processTranscriptLine(lastNonWs, parserState);
+          parserState.remainderBuf = Buffer.alloc(0);
+        } catch {
+          // Incomplete JSON line — keep raw bytes untouched until next append
+        }
+      }
+    }
+  }
+
+  const editingTurns = parserState.allTurns
+    .map((t) => ({
+      ...t,
+      ops: t.ops.filter((op) => !op.failed),
+    }))
+    .filter((t) => t.ops.length > 0);
+
+  const parsed = {
+    found: true,
+    etag: `${filePath}:${st.ino}:${st.mtimeMs}:${parserState.offset}`,
+    turns: editingTurns,
+  };
+  parserState.key = parsed.etag;
+  parserState.parsed = parsed;
+
+  transcriptCache.set(conversationId, parserState);
+  if (transcriptCache.size > MAX_CACHED_CONVERSATIONS) {
+    transcriptCache.delete(transcriptCache.keys().next().value);
+  }
+  return parsed;
+}
+
+function lineMatchesSymbol(l, sym, addedLinesSet) {
+  const ln = l.newLine ?? l.anchorNewLine;
+  if (!Number.isFinite(ln)) return false;
+  if (l.type === 'del') {
+    if (ln === sym.startLine) return Boolean(addedLinesSet && addedLinesSet.has(sym.startLine));
+    return ln > sym.startLine && ln <= sym.endLine;
+  }
+  return ln >= sym.startLine && ln <= sym.endLine;
+}
+
+async function buildFileCardFromOps(absPath, ops, rootCanon, { previewLines = 60, includePreview = true } = {}) {
+  const relPath = rootCanon && isInsideRoot(rootCanon, absPath)
+    ? relative(rootCanon, absPath).replace(/\\/g, '/')
+    : absPath;
+  let exists = false;
+  let currentContent = '';
+  try {
+    if (existsSync(absPath)) {
+      const lst = lstatSync(absPath);
+      exists = true;
+      // Reject symlinks and verify strict containment inside rootCanon before reading!
+      const safe = !rootCanon || resolvePathInsideRoot(rootCanon, absPath, { allowMissing: false }).ok;
+      if (safe && !lst.isSymbolicLink() && lst.isFile() && lst.size <= 512 * 1024) {
+        const raw = readFileSync(absPath, 'utf-8');
+        if (!raw.includes('\0')) currentContent = raw;
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const hunks = [];
+  let added = 0;
+  let removed = 0;
+  let isNewWrite = false;
+
+  for (const op of ops) {
+    if (op.tool === 'edit_file') {
+      const locatedLine = op.startLineHint
+        ? (findLineInCurrentFile(currentContent, op.replacement, op.startLineHint) || op.startLineHint)
+        : (findLineInCurrentFile(currentContent, op.replacement) || 1);
+      const opHunks = buildHunkFromReplacement(op.target, op.replacement, locatedLine);
+      for (const h of opHunks) {
+        for (const l of h.lines) {
+          if (l.type === 'add') added++;
+          else if (l.type === 'del') removed++;
+        }
+        hunks.push(h);
+      }
+    } else if (op.tool === 'write_file') {
+      isNewWrite = !op.overwrite && !op.append;
+      const writeLines = splitTextLines(op.content);
+      added += writeLines.length;
+      let startLn = 1;
+      let label = '新建文件';
+      if (op.append) {
+        label = '追加内容';
+        const totalDiskLines = splitTextLines(currentContent).length || writeLines.length;
+        const guess = Math.max(1, totalDiskLines - writeLines.length + 1);
+        startLn = findLineInCurrentFile(currentContent, op.content, guess) || guess;
+      } else if (op.overwrite) {
+        label = '整文件重写';
+      }
+      hunks.push({
+        header: `@@ -0,0 +${startLn},${writeLines.length} @@ (${label})`,
+        oldStart: 0,
+        newStart: startLn,
+        lines: writeLines.map((text, idx) => ({
+          type: 'add',
+          oldLine: null,
+          newLine: startLn + idx,
+          text,
+        })),
+      });
+    }
+  }
+
+  const touchedMethods = [];
+  let allAstSymbols = [];
+  let astEngine = 'none';
+  let lang = '';
+  const stem = fileStemOf(relPath);
+
+  if (exists && currentContent) {
+    try {
+      const ast = await extractAstSymbols(currentContent, absPath);
+      astEngine = ast.engine;
+      lang = ast.lang;
+      allAstSymbols = ast.symbols || [];
+      const addedLinesSet = new Set();
+      for (const h of hunks) {
+        for (const l of h.lines) {
+          if (l.type === 'add' && l.newLine != null) addedLinesSet.add(l.newLine);
+        }
+      }
+
+      for (const sym of ast.symbols.filter((s) => s.kind !== 'class')) {
+        let mAdd = 0;
+        let mDel = 0;
+        let jumpLine = sym.nameLine || sym.startLine;
+        let found = false;
+        for (const h of hunks) {
+          for (const l of h.lines) {
+            if (l.type === 'ctx') continue;
+            if (lineMatchesSymbol(l, sym, addedLinesSet)) {
+              const ln = l.newLine ?? l.anchorNewLine;
+              if (l.type === 'add') {
+                mAdd++;
+                if (!found) { jumpLine = ln; found = true; }
+              } else if (l.type === 'del') {
+                mDel++;
+                if (!found) { jumpLine = ln; found = true; }
+              }
+            }
+          }
+        }
+        if (mAdd > 0 || mDel > 0) {
+          const displayClass = sym.className && sym.className !== stem
+            ? (sym.className.startsWith(`${stem}.`) ? sym.className.slice(stem.length + 1) : sym.className)
+            : '';
+          touchedMethods.push({
+            kind: sym.kind,
+            name: sym.name,
+            className: sym.className,
+            displayClass,
+            fullName: sym.fullName,
+            params: sym.params,
+            startLine: sym.startLine,
+            endLine: sym.endLine,
+            nameLine: sym.nameLine,
+            jumpLine,
+            added: mAdd,
+            removed: mDel,
+          });
+        }
+      }
+    } catch {
+      // ignore AST failures
+    }
+  }
+
+  let previewDiff = null;
+  if (includePreview) {
+    let totalDiffLines = 0;
+    for (const h of hunks) totalDiffLines += h.lines.length;
+    let remaining = previewLines;
+    const previewHunks = [];
+    for (const h of hunks) {
+      if (remaining <= 0) break;
+      if (h.lines.length <= remaining) {
+        previewHunks.push(h);
+        remaining -= h.lines.length;
+      } else {
+        previewHunks.push({ ...h, lines: h.lines.slice(0, remaining) });
+        remaining = 0;
+      }
+    }
+    const annotatedPreview = annotateHunksWithSymbols(previewHunks, allAstSymbols, stem);
+    const highlightedPreview = await highlightHunks(annotatedPreview, relPath);
+    const shownLines = highlightedPreview.reduce((s, h) => s + h.lines.length, 0);
+    const omittedLines = Math.max(0, totalDiffLines - shownLines);
+    previewDiff = {
+      ok: true,
+      hunks: highlightedPreview,
+      totalLines: totalDiffLines,
+      shownLines,
+      truncated: omittedLines > 0,
+      omittedLines,
+    };
+  }
+
+  const firstCh = hunks[0]?.lines.find((l) => l.type !== 'ctx');
+  const firstChangedLine = firstCh?.newLine ?? firstCh?.anchorNewLine ?? hunks[0]?.newStart ?? 1;
+
+  return {
+    path: relPath,
+    absPath,
+    status: !exists ? 'D' : (isNewWrite ? 'A' : 'M'),
+    isDeleted: !exists,
+    isGenerated: false,
+    touchedByAgent: true,
+    editCount: ops.length,
+    added,
+    removed,
+    firstChangedLine,
+    astEngine,
+    lang,
+    methods: touchedMethods,
+    ...(previewDiff ? { previewDiff } : {}),
+  };
+}
+
+/**
+ * Builds rich turn-level file cards strictly scoped inside `workspaceRoot`.
+ * Requires non-empty `workspaceRoot` so out-of-workspace files are NEVER returned.
+ */
+export async function buildTurnView(
+  conversationId,
+  workspaceRoot,
+  requestedTurnNumber = null,
+  { previewLines = 60, inlinePreviewFiles = 6 } = {},
+) {
+  const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
+    ? canonicalizePath(workspaceRoot)
+    : '';
+  const parsed = parseConversationTurns(conversationId);
+  if (!rootCanon || !parsed.found || parsed.turns.length === 0) {
+    return {
+      ok: true,
+      hasTurns: false,
+      turnsMeta: [],
+      selectedTurn: null,
+      files: [],
+      totalFiles: 0,
+      totalAdded: 0,
+      totalRemoved: 0,
+    };
+  }
+
+  const scopedTurns = parsed.turns
+    .map((t) => ({
+      ...t,
+      ops: t.ops.filter((op) => isInsideRoot(rootCanon, op.absPath)),
+    }))
+    .filter((t) => t.ops.length > 0);
+
+  if (scopedTurns.length === 0) {
+    return {
+      ok: true,
+      hasTurns: false,
+      etag: parsed.etag,
+      turnsMeta: [],
+      selectedTurn: null,
+      files: [],
+      totalFiles: 0,
+      totalAdded: 0,
+      totalRemoved: 0,
+    };
+  }
+
+  const turnsMeta = scopedTurns.map((t) => {
+    const uniqueFiles = new Set(t.ops.map((op) => op.absPath));
+    return {
+      turnNumber: t.turnNumber,
+      prompt: t.prompt || `第 ${t.turnNumber} 轮`,
+      createdAt: t.createdAt,
+      fileCount: uniqueFiles.size,
+      opCount: t.ops.length,
+    };
+  });
+
+  const chosenTurn = (requestedTurnNumber
+    ? scopedTurns.find((t) => t.turnNumber === Number(requestedTurnNumber))
+    : null) || scopedTurns[scopedTurns.length - 1];
+
+  const fileMap = new Map();
+  for (const op of chosenTurn.ops) {
+    if (!fileMap.has(op.absPath)) fileMap.set(op.absPath, []);
+    fileMap.get(op.absPath).push(op);
+  }
+
+  const files = [];
+  let idx = 0;
+  for (const [absPath, ops] of fileMap.entries()) {
+    files.push(await buildFileCardFromOps(absPath, ops, rootCanon, {
+      previewLines,
+      includePreview: idx < inlinePreviewFiles,
+    }));
+    idx++;
+  }
+
+  return {
+    ok: true,
+    hasTurns: true,
+    etag: parsed.etag,
+    turnsMeta,
+    selectedTurn: {
+      turnNumber: chosenTurn.turnNumber,
+      prompt: chosenTurn.prompt || `第 ${chosenTurn.turnNumber} 轮`,
+      createdAt: chosenTurn.createdAt,
+    },
+    files,
+    totalFiles: files.length,
+    totalAdded: files.reduce((s, f) => s + f.added, 0),
+    totalRemoved: files.reduce((s, f) => s + f.removed, 0),
+  };
+}
+
+/**
+ * Loads full turn-scoped diff for a single file inside `workspaceRoot`.
+ */
+export async function getTurnSingleFileDiff(conversationId, workspaceRoot, relOrAbsPath, requestedTurnNumber = null, { full = false } = {}) {
+  const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
+    ? canonicalizePath(workspaceRoot)
+    : '';
+  const parsed = parseConversationTurns(conversationId);
+  if (!rootCanon || !parsed.found || parsed.turns.length === 0) return null;
+
+  const scopedTurns = parsed.turns
+    .map((t) => ({ ...t, ops: t.ops.filter((op) => isInsideRoot(rootCanon, op.absPath)) }))
+    .filter((t) => t.ops.length > 0);
+  if (scopedTurns.length === 0) return null;
+
+  const chosenTurn = (requestedTurnNumber
+    ? scopedTurns.find((t) => t.turnNumber === Number(requestedTurnNumber))
+    : null) || scopedTurns[scopedTurns.length - 1];
+
+  const matchingOps = [];
+  let matchedAbs = '';
+  for (const op of chosenTurn.ops) {
+    const rel = relative(rootCanon, op.absPath).replace(/\\/g, '/');
+    if (rel === relOrAbsPath || op.absPath === relOrAbsPath) {
+      matchedAbs = op.absPath;
+      matchingOps.push(op);
+    }
+  }
+  if (!matchingOps.length || !matchedAbs) return null;
+  const card = await buildFileCardFromOps(matchedAbs, matchingOps, rootCanon, {
+    previewLines: full ? 4000 : 200,
+    includePreview: true,
+  });
+  return { ok: true, path: card.path, ...card.previewDiff };
+}
+
+/**
+ * Builds fallback file cards across ALL turns of a conversation for workspace files already committed.
+ */
+export async function buildSessionFallbackFiles(
+  conversationId,
+  workspaceRoot,
+  excludeAbsPaths = new Set(),
+  { previewLines = 60, inlinePreviewFiles = 6 } = {},
+) {
+  const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
+    ? canonicalizePath(workspaceRoot)
+    : '';
+  const parsed = parseConversationTurns(conversationId);
+  if (!rootCanon || !parsed.found || parsed.turns.length === 0) return [];
+
+  const opsByAbs = new Map();
+  for (const t of parsed.turns) {
+    for (const op of t.ops) {
+      if (excludeAbsPaths.has(op.absPath)) continue;
+      if (!isInsideRoot(rootCanon, op.absPath)) continue;
+      if (!opsByAbs.has(op.absPath)) opsByAbs.set(op.absPath, []);
+      opsByAbs.get(op.absPath).push(op);
+    }
+  }
+
+  const cards = [];
+  let idx = 0;
+  for (const [absPath, ops] of opsByAbs.entries()) {
+    cards.push(await buildFileCardFromOps(absPath, ops, rootCanon, {
+      previewLines,
+      includePreview: idx < inlinePreviewFiles,
+    }));
+    idx++;
+  }
+  return cards;
+}
+
+/**
+ * Loads full conversation-scoped edit diff for a single workspace file.
+ * Requires non-empty `workspaceRoot` and strictly enforces `isInsideRoot(rootCanon, op.absPath)`.
+ */
+export async function getSessionSingleFileDiff(conversationId, workspaceRoot, relOrAbsPath, { full = false } = {}) {
+  const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
+    ? canonicalizePath(workspaceRoot)
+    : '';
+  const parsed = parseConversationTurns(conversationId);
+  if (!rootCanon || !parsed.found || parsed.turns.length === 0) return null;
+
+  const matchingOps = [];
+  let matchedAbs = '';
+  for (const t of parsed.turns) {
+    for (const op of t.ops) {
+      if (!isInsideRoot(rootCanon, op.absPath)) continue;
+      const rel = relative(rootCanon, op.absPath).replace(/\\/g, '/');
+      if (rel === relOrAbsPath || op.absPath === relOrAbsPath) {
+        matchedAbs = op.absPath;
+        matchingOps.push(op);
+      }
+    }
+  }
+  if (!matchingOps.length || !matchedAbs) return null;
+  const card = await buildFileCardFromOps(matchedAbs, matchingOps, rootCanon, {
+    previewLines: full ? 4000 : 200,
+    includePreview: true,
+  });
+  return { ok: true, path: card.path, ...card.previewDiff };
+}
+
+/**
+ * Returns the set of all canonical file absolute paths edited across the entire conversation.
+ */
+export function getConversationEditedPaths(conversationId) {
+  const parsed = parseConversationTurns(conversationId);
+  const paths = new Set();
+  for (const t of parsed.turns) {
+    for (const op of t.ops) paths.add(op.absPath);
+  }
+  return { paths, turnsCount: parsed.turns.length, etag: parsed.etag };
+}

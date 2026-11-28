@@ -1,0 +1,46 @@
+{
+  "name": "agy-diff",
+  "version": "1.5.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "linannn <https://github.com/linannn>",
+  "homepage": "https://github.com/linannn/agy-diff#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/linannn/agy-diff.git"
+  },
+  "bugs": {
+    "url": "https://github.com/linannn/agy-diff/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "description": "3-scope Shiki diff viewer, Tree-sitter AST symbol navigator & one-click external IDE jumper for Antigravity (VS Code, Cursor, Windsurf, Zed, JetBrains IDEs, Sublime & custom editors).",
+  "keywords": [
+    "antigravity",
+    "antigravity-plugin",
+    "sidecar",
+    "git-diff",
+    "tree-sitter",
+    "shiki",
+    "vscode",
+    "cursor",
+    "intellij",
+    "zed"
+  ],
+  "scripts": {
+    "build": "node scripts/build-and-install.mjs",
+    "install-plugin": "node scripts/build-and-install.mjs --install",
+    "test": "node scripts/test-suite.mjs",
+    "validate": "agy plugin validate --strict ."
+  },
+  "dependencies": {
+    "shiki": "^4.6.0",
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "^0.20.8"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

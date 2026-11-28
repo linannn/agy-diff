@@ -1,0 +1,271 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Response, SidecarApp } from 'sidecar_sdk';
+import { analyzeWorkspaceDiff, getSingleFileDiff } from './diff-engine.mjs';
+import { detectIdes, invalidateIdeCache, isExecutable, jumpToIde, openDiffInIde, recommendIdeForWorkspace } from './ide-manager.mjs';
+import { canonicalizePath } from './path-safety.mjs';
+import { loadAgentEditsState, loadPrefs, rememberWorkspaceIde, savePrefs } from './prefs-store.mjs';
+import {
+  buildSessionFallbackFiles,
+  buildTurnView,
+  getConversationEditedPaths,
+  getSessionSingleFileDiff,
+  getTurnSingleFileDiff,
+} from './transcript-tracker.mjs';
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const STATIC_ROUTES = {
+  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+};
+
+// Small LRU caches so turn switches / settings saves hit cached fullDiff cleanly
+const fullDiffCache = new Map(); // `${workspace}:${diffEtag}` -> fullDiff
+const lastWorkspaceDiffEtag = new Map(); // workspace -> diffEtag
+
+function cacheFullDiff(workspace, diffObj) {
+  if (!diffObj || !diffObj.ok || !diffObj.etag) return;
+  const k = `${workspace}:${diffObj.etag}`;
+  fullDiffCache.set(k, diffObj);
+  lastWorkspaceDiffEtag.set(workspace, diffObj.etag);
+  if (fullDiffCache.size > 8) {
+    fullDiffCache.delete(fullDiffCache.keys().next().value);
+  }
+}
+
+function getAgentTouchedSet(agentState, convId, transcriptPaths) {
+  const set = new Set();
+  if (transcriptPaths instanceof Set) {
+    for (const p of transcriptPaths) set.add(canonicalizePath(p));
+  }
+  if (!agentState) return set;
+  if (convId && Array.isArray(agentState.editsByConversation?.[convId])) {
+    for (const p of agentState.editsByConversation[convId]) set.add(canonicalizePath(p));
+  }
+  // Only fall back to global recentEdits when conversationId is absent (prevents cross-conversation leakage)
+  if (!convId && set.size === 0 && Array.isArray(agentState.recentEdits)) {
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const e of agentState.recentEdits) {
+      if (e?.path && (!e.ts || e.ts >= cutoff)) set.add(canonicalizePath(e.path));
+    }
+  }
+  return set;
+}
+
+function jsonError(error, status = 400) {
+  return new Response(JSON.stringify({ ok: false, error }), {
+    status,
+    contentType: 'application/json; charset=utf-8',
+  });
+}
+
+const app = new SidecarApp();
+
+app.page('/', () => readFileSync(join(MODULE_DIR, 'index.html'), 'utf-8'));
+
+for (const [route, [file, contentType]] of Object.entries(STATIC_ROUTES)) {
+  app.api(
+    route,
+    () => new Response(readFileSync(join(MODULE_DIR, file), 'utf-8'), { contentType }),
+    'GET',
+  );
+}
+
+app.api('/api/diff', async (data) => {
+  const agentState = loadAgentEditsState();
+  const prefs = loadPrefs();
+  const convId = String(app.config?.conversationId || data.conversationId || '').trim();
+  const requestedWs = String(data.workspace || '').trim();
+  const hookWs = (convId && agentState?.conversationWorkspaces?.[convId]) || agentState?.lastWorkspace || '';
+  const workspace = requestedWs || hookWs || process.cwd();
+  const wsCanon = canonicalizePath(workspace);
+  const turnParam = data.turn ? Number(data.turn) : null;
+
+  const convInfo = getConversationEditedPaths(convId);
+  const agentTouchedSet = getAgentTouchedSet(agentState, convId, convInfo.paths);
+
+  const clientEtag = String(data.etag || '').trim();
+  const clientDiffEtag = clientEtag.split('|')[0] || '';
+  // Reuse server's last known diff ETag even on force requests (e.g. turn switch / settings save)
+  // so unchanged Git repos hit `fullDiffCache` without re-running `git diff HEAD` + AST + Shiki!
+  const probeDiffEtag = clientDiffEtag || lastWorkspaceDiffEtag.get(wsCanon) || '';
+
+  const [ides, diff] = await Promise.all([
+    detectIdes(),
+    analyzeWorkspaceDiff(workspace, {
+      ifNoneMatch: probeDiffEtag,
+      agentTouchedSet,
+      agentStateUpdatedAt: agentState?.updatedAt || 0,
+      inlinePreviewFiles: 6,
+      previewLines: 60,
+    }),
+  ]);
+
+  const ideSig = ides.map((i) => `${i.id}:${i.installed ? 1 : 0}${i.running ? 1 : 0}`).join(',');
+  const repoForSig = diff.workspace || wsCanon;
+  const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}`;
+  const combinedEtag = `${diff.etag || 'none'}|${ideSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
+
+  if (clientEtag && diff.unchanged && clientEtag === combinedEtag) {
+    return {
+      unchanged: true,
+      etag: combinedEtag,
+    };
+  }
+
+  let fullDiff = diff;
+  if (diff.unchanged) {
+    const cached = fullDiffCache.get(`${repoForSig}:${diff.etag}`);
+    if (cached) {
+      fullDiff = cached;
+    } else {
+      fullDiff = await analyzeWorkspaceDiff(workspace, {
+        agentTouchedSet,
+        agentStateUpdatedAt: agentState?.updatedAt || 0,
+        inlinePreviewFiles: 6,
+        previewLines: 60,
+      });
+    }
+  }
+  cacheFullDiff(repoForSig, fullDiff);
+
+  const repoRoot = fullDiff.workspace || wsCanon;
+  const turnView = await buildTurnView(convId, repoRoot, turnParam, {
+    previewLines: 60,
+    inlinePreviewFiles: 6,
+  });
+
+  const gitByAbs = new Map((fullDiff.files || []).map((f) => [f.absPath, f]));
+  const sessionFiles = [];
+  const includedAbs = new Set();
+
+  for (const absPath of agentTouchedSet) {
+    const gitHit = gitByAbs.get(absPath);
+    if (gitHit) {
+      sessionFiles.push(gitHit);
+      includedAbs.add(absPath);
+    }
+  }
+
+  if (convId) {
+    const fallbackCards = await buildSessionFallbackFiles(convId, repoRoot, includedAbs, {
+      previewLines: 60,
+      inlinePreviewFiles: Math.max(0, 6 - sessionFiles.length),
+    });
+    for (const card of fallbackCards) {
+      sessionFiles.push(card);
+      includedAbs.add(card.absPath);
+    }
+  }
+
+  const recommendedIde = recommendIdeForWorkspace(ides, repoRoot, fullDiff.files || []);
+  const savedIde = prefs.workspaceIde?.[repoRoot] || '';
+  const recentWorkspaces = [
+    ...new Set([
+      repoRoot,
+      ...Object.keys(prefs.workspaceIde || {}),
+      ...(agentState?.workspaces || []),
+    ].filter(Boolean)),
+  ].slice(0, 12);
+
+  return {
+    unchanged: false,
+    etag: combinedEtag,
+    workspace: repoRoot,
+    conversationId: convId,
+    recentWorkspaces,
+    ides,
+    recommendedIde,
+    savedIde,
+    prefs,
+    diff: fullDiff,
+    turnView,
+    sessionView: {
+      totalFiles: sessionFiles.length,
+      totalAdded: sessionFiles.reduce((s, f) => s + (f.added || 0), 0),
+      totalRemoved: sessionFiles.reduce((s, f) => s + (f.removed || 0), 0),
+      files: sessionFiles,
+    },
+  };
+}, 'GET');
+
+app.api('/api/file-diff', async (data) => {
+  const workspace = String(data.workspace || '').trim();
+  const relPath = String(data.path || '').trim();
+  const oldPath = String(data.oldPath || '').trim();
+  const scope = String(data.scope || 'git').trim();
+  const convId = String(app.config?.conversationId || data.conversationId || '').trim();
+  const turnParam = data.turn ? Number(data.turn) : null;
+  const full = data.full === '1' || data.full === 'true';
+
+  // Enforce BOTH workspace and path BEFORE any scope handler!
+  if (!workspace || !relPath) {
+    return jsonError('缺少 workspace 或 path 参数', 400);
+  }
+
+  if (scope === 'turn' && convId) {
+    const turnDiff = await getTurnSingleFileDiff(convId, workspace, relPath, turnParam, { full });
+    if (turnDiff) return turnDiff;
+  }
+
+  const gitResult = await getSingleFileDiff(workspace, relPath, { full, oldPath });
+
+  // Block traversal / invalid path BEFORE any session fallback!
+  if (!gitResult.ok && /路径越界|无效/.test(gitResult.error || '')) {
+    return jsonError(gitResult.error, 400);
+  }
+
+  if (scope === 'session' && convId && (!gitResult.ok || !gitResult.hunks?.length)) {
+    const sessionDiff = await getSessionSingleFileDiff(convId, workspace, relPath, { full });
+    if (sessionDiff) return sessionDiff;
+  }
+
+  return gitResult;
+}, 'GET');
+
+app.api('/api/jump', async (data) => {
+  const workspace = String(data.workspace || '').trim();
+  const ide = String(data.ide || 'vscode').trim();
+  const res = await jumpToIde({
+    ide,
+    file: data.file,
+    line: data.line,
+    column: data.column,
+    workspace,
+    mode: data.mode || 'cli',
+    jetbrainsProjectArg: data.jetbrainsProjectArg,
+  });
+  if (res.ok && workspace && ide && data.remember !== false) {
+    rememberWorkspaceIde(canonicalizePath(workspace), ide);
+  }
+  return res;
+}, 'POST');
+
+app.api('/api/open-diff', async (data) => {
+  const workspace = String(data.workspace || '').trim();
+  const ide = String(data.ide || 'vscode').trim();
+  const res = await openDiffInIde({
+    ide,
+    workspace,
+    relPath: data.relPath,
+    oldPath: data.oldPath || '',
+  });
+  if (res.ok && workspace && ide && data.remember !== false) {
+    rememberWorkspaceIde(canonicalizePath(workspace), ide);
+  }
+  return res;
+}, 'POST');
+
+app.api('/api/prefs', async (data) => {
+  const saved = savePrefs(data || {});
+  invalidateIdeCache();
+  const ides = await detectIdes({ forceRefresh: true });
+  const invalidCliPaths = Object.entries(saved.customCliPaths || {})
+    .filter(([, p]) => p && !isExecutable(p))
+    .map(([id]) => id);
+  return { ok: true, prefs: saved, ides, invalidCliPaths };
+}, 'POST');
+
+console.log('[agy-diff] sidecar starting');
+app.run();

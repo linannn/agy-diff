@@ -1,0 +1,34 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "agy-diff",
+  "displayName": "Agy Diff",
+  "version": "1.5.0",
+  "description": "3-scope Shiki diff viewer, Tree-sitter AST symbol navigator & one-click external IDE jumper for Antigravity (VS Code, Cursor, Windsurf, Zed, JetBrains IDEs, Sublime & custom editors).",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Agy Diff to review my current code changes in my IDE",
+    "Show which functions and methods changed in this workspace",
+    "Summarize the modified symbols on this branch"
+  ],
+  "author": {
+    "name": "linannn",
+    "url": "https://github.com/linannn"
+  },
+  "homepage": "https://github.com/linannn/agy-diff",
+  "repository": "https://github.com/linannn/agy-diff",
+  "license": "MIT",
+  "keywords": [
+    "diff",
+    "git",
+    "ide",
+    "vscode",
+    "cursor",
+    "windsurf",
+    "zed",
+    "intellij",
+    "jetbrains",
+    "tree-sitter",
+    "shiki",
+    "code-review"
+  ]
+}
