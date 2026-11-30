@@ -6,6 +6,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { canonicalizePath, resolvePathInsideRoot } from './path-safety.mjs';
 import { loadPrefs, resolveDataDir } from './prefs-store.mjs';
+import { isLinkedWorktreeRoot } from './worktree-discovery.mjs';
 
 const execFileAsync = promisify(execFile);
 const IS_MAC = process.platform === 'darwin';
@@ -824,9 +825,12 @@ export async function jumpToIde({
     args.push(`${absFile}:${safeLine}:${safeCol}`);
   } else if (target.family === 'jetbrains') {
     const policy = jetbrainsProjectArg || prefs.jetbrainsProjectArg || 'auto';
+    // When developing inside a Git worktree (`.worktree/<branch>`), explicitly pass the worktree root
+    // in `auto` mode so JetBrains routes directly to the standalone Worktree IDE window!
+    const isWorktree = Boolean(workspace && isLinkedWorktreeRoot(workspace));
     const shouldPassWorkspace = (
       policy === 'always'
-      || (policy === 'auto' && !target.running)
+      || (policy === 'auto' && (!target.running || isWorktree))
     ) && workspace && existsSync(workspace);
     if (shouldPassWorkspace) {
       args.push(resolve(workspace));

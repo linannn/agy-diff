@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import { classifySymbolHitsInFile } from './ast-parser.mjs';
 import { isGeneratedPath } from './diff-engine.mjs';
 import { canonicalizePath, resolvePathInsideRoot } from './path-safety.mjs';
+import { hasGitMarker } from './worktree-discovery.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -21,6 +22,10 @@ const MAX_TOTAL_CALLERS = 60;
 const MAX_TOTAL_IMPORTS = 30;
 const WALK_SKIP_DIRS = new Set([
   '.git',
+  '.worktree',
+  '.worktrees',
+  'worktree',
+  'worktrees',
   'node_modules',
   'dist',
   'build',
@@ -165,7 +170,7 @@ function walkWorkspaceCodeFiles(rootCanon, maxFiles = 400) {
       if (ent.isSymbolicLink()) continue;
       const full = join(dir, ent.name);
       if (ent.isDirectory()) {
-        if (!WALK_SKIP_DIRS.has(ent.name)) stack.push(full);
+        if (!WALK_SKIP_DIRS.has(ent.name) && !hasGitMarker(full)) stack.push(full);
       } else if (ent.isFile()) {
         const rel = relative(rootCanon, full).replace(/\\/g, '/');
         if (isCodeCandidatePath(rel)) result.push(rel);

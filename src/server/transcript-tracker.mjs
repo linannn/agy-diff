@@ -5,6 +5,7 @@ import { extractAstSymbols } from './ast-parser.mjs';
 import { highlightHunks } from './highlighter.mjs';
 import { annotateHunksWithSymbols } from './hunk-annotator.mjs';
 import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.mjs';
+import { isDirectMemberOfRoot } from './worktree-discovery.mjs';
 
 const ID_RE = /^[0-9a-f-]{8,}$/i;
 const MAX_CACHED_CONVERSATIONS = 8;
@@ -251,9 +252,7 @@ function fileStemOf(relPath) {
 }
 
 function isInsideRoot(rootCanon, absPath) {
-  if (!rootCanon || !absPath) return false;
-  const rel = relative(rootCanon, canonicalizePath(absPath));
-  return isStrictSubpath(rel);
+  return isDirectMemberOfRoot(rootCanon, absPath);
 }
 
 function processTranscriptLine(line, parserState) {
@@ -944,13 +943,18 @@ export async function getSessionSingleFileDiff(conversationId, workspaceRoot, re
 }
 
 /**
- * Returns the set of all canonical file absolute paths edited across the entire conversation.
+ * Returns the set AND chronological sequence of all canonical file absolute paths edited
+ * across the conversation (`orderedPaths` last item = latest file touched in this session).
  */
 export function getConversationEditedPaths(conversationId) {
   const parsed = parseConversationTurns(conversationId);
   const paths = new Set();
+  const orderedPaths = [];
   for (const t of parsed.turns) {
-    for (const op of t.ops) paths.add(op.absPath);
+    for (const op of t.ops) {
+      paths.add(op.absPath);
+      orderedPaths.push(op.absPath);
+    }
   }
-  return { paths, turnsCount: parsed.turns.length, etag: parsed.etag };
+  return { paths, orderedPaths, turnsCount: parsed.turns.length, etag: parsed.etag };
 }

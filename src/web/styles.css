@@ -101,6 +101,7 @@ html, body {
   align-items: center;
   gap: 5px;
   min-width: 0;
+  overflow: hidden;
   flex: 1;
 }
 .ide-picker {
@@ -127,7 +128,9 @@ html, body {
   font-weight: 600;
   padding: 1px 2px 1px 0;
   cursor: pointer;
-  max-width: 112px;
+  max-width: 104px;
+  white-space: nowrap;
+  overflow: hidden;
   text-overflow: ellipsis;
   outline: none;
 }
@@ -1658,4 +1661,83 @@ html, body {
   font-size: 10px;
   color: var(--jp-fg-2);
   border-top: 1px solid color-mix(in srgb, var(--jp-border) 60%, transparent);
+}
+
+/* v2.1 Single-Select Target Switcher & Concise 2-Line Storage Cap */
+.target-picker {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+  padding: 2px 5px 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--jp-border);
+  background: var(--jp-bg-2);
+  overflow: hidden;
+  transition: border-color 0.12s;
+}
+.target-picker:hover,
+.target-picker:focus-within {
+  border-color: var(--jp-accent);
+}
+.target-select {
+  border: none;
+  background: transparent;
+  color: var(--jp-fg);
+  font-family: var(--jp-mono);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.35;
+  padding: 1px 2px 1px 0;
+  cursor: pointer;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  outline: none;
+}
+.target-select option {
+  background: var(--jp-bg-2);
+  color: var(--jp-fg);
+}
+
+.storage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.storage-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.storage-usage {
+  font-family: var(--jp-mono);
+  font-size: 11px;
+  color: var(--jp-fg-2);
+}
+.btn-clean {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--jp-border);
+  background: var(--jp-bg);
+  color: var(--jp-fg-2);
+  font-size: 10.5px;
+  font-weight: 550;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.12s;
+}
+.btn-clean:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--jp-del-fg) 55%, transparent);
+  background: color-mix(in srgb, var(--jp-del-fg) 12%, transparent);
+  color: var(--jp-del-fg);
+}
+.btn-clean:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }

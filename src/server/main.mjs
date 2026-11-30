@@ -8,6 +8,7 @@ import { analyzeSymbolImpact, invalidateImpactCache } from './impact-analyzer.mj
 import { canonicalizePath } from './path-safety.mjs';
 import { loadAgentEditsState, loadPrefs, rememberWorkspaceIde, savePrefs } from './prefs-store.mjs';
 import { getRewindInfo, rewindChanges, undoRewind } from './rewind-engine.mjs';
+import { getStorageStats, runStorageCleanup } from './storage-manager.mjs';
 import {
   buildSessionFallbackFiles,
   buildTurnView,
@@ -15,6 +16,7 @@ import {
   getSessionSingleFileDiff,
   getTurnSingleFileDiff,
 } from './transcript-tracker.mjs';
+import { discoverSessionTargets, invalidateWorktreeDiscoveryCache } from './worktree-discovery.mjs';
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const STATIC_ROUTES = {
@@ -34,6 +36,7 @@ function invalidateWorkspaceCaches(workspace) {
     if (key.startsWith(`${wsCanon}:`)) fullDiffCache.delete(key);
   }
   invalidateImpactCache(wsCanon);
+  invalidateWorktreeDiscoveryCache(wsCanon);
 }
 
 function cacheFullDiff(workspace, diffObj) {
@@ -87,21 +90,48 @@ for (const [route, [file, contentType]] of Object.entries(STATIC_ROUTES)) {
 app.api('/api/diff', async (data) => {
   const agentState = loadAgentEditsState();
   const prefs = loadPrefs();
-  const convId = String(app.config?.conversationId || data.conversationId || '').trim();
+  const convId = String(data.conversationId || app.config?.conversationId || '').trim();
+  const requestedAnchor = String(data.anchor || '').trim();
+  const requestedTarget = String(data.target || '').trim();
   const requestedWs = String(data.workspace || '').trim();
+  let extraWorkspaces = [];
+  if (data.extraAnchors) {
+    try {
+      const parsed = JSON.parse(String(data.extraAnchors));
+      if (Array.isArray(parsed)) extraWorkspaces = parsed.map((p) => String(p || '').trim()).filter(Boolean).slice(0, 8);
+    } catch {
+      // ignore
+    }
+  }
   const hookWs = (convId && agentState?.conversationWorkspaces?.[convId]) || agentState?.lastWorkspace || '';
-  const workspace = requestedWs || hookWs || process.cwd();
-  const wsCanon = canonicalizePath(workspace);
+
+  const anchorWs = requestedAnchor || requestedWs || hookWs || process.cwd();
+  const explicitTarget = requestedTarget || (requestedAnchor && requestedWs ? requestedWs : '');
   const turnParam = data.turn ? Number(data.turn) : null;
 
   const convInfo = getConversationEditedPaths(convId);
   const agentTouchedSet = getAgentTouchedSet(agentState, convId, convInfo.paths);
+  const orderedSessionPaths = convInfo.orderedPaths.length > 0
+    ? convInfo.orderedPaths
+    : (convId && Array.isArray(agentState?.editsByConversation?.[convId])
+        ? [...agentState.editsByConversation[convId]].reverse()
+        : []);
 
   const clientEtag = String(data.etag || '').trim();
-  const clientDiffEtag = clientEtag.split('|')[0] || '';
-  // Reuse server's last known diff ETag even on force requests (e.g. turn switch / settings save)
-  // so unchanged Git repos hit `fullDiffCache` without re-running `git diff HEAD` + AST + Shiki!
-  const probeDiffEtag = clientDiffEtag || lastWorkspaceDiffEtag.get(wsCanon) || '';
+  const targetDiscovery = await discoverSessionTargets({
+    anchorWorkspace: anchorWs,
+    extraWorkspaces,
+    explicitTarget,
+    orderedSessionPaths,
+    skipCache: !clientEtag,
+  });
+  const workspace = targetDiscovery.selectedRoot || canonicalizePath(anchorWs);
+  const wsCanon = canonicalizePath(workspace);
+
+  const clientParts = clientEtag.split('|');
+  const clientDiffEtag = clientParts[0] || '';
+  const clientTargetSig = clientParts[1] || '';
+  const probeDiffEtag = (clientTargetSig === wsCanon ? clientDiffEtag : '') || lastWorkspaceDiffEtag.get(wsCanon) || '';
 
   const [ides, diff] = await Promise.all([
     detectIdes(),
@@ -116,9 +146,12 @@ app.api('/api/diff', async (data) => {
 
   const ideSig = ides.map((i) => `${i.id}:${i.installed ? 1 : 0}${i.running ? 1 : 0}`).join(',');
   const repoForSig = diff.workspace || wsCanon;
+  const targetsSig = (targetDiscovery.targets || [])
+    .map((t) => `${t.root}:${t.branch}:${t.sessionCount}:${t.dirtyCount}`)
+    .join(';');
   const rewindInfo = getRewindInfo(convId, repoForSig);
   const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}`;
-  const combinedEtag = `${diff.etag || 'none'}|${ideSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
+  const combinedEtag = `${diff.etag || 'none'}|${repoForSig}|${targetsSig}|${ideSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.maxStorageMb || 64}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
 
   if (clientEtag && diff.unchanged && clientEtag === combinedEtag) {
     return {
@@ -177,15 +210,20 @@ app.api('/api/diff', async (data) => {
   const recentWorkspaces = [
     ...new Set([
       repoRoot,
+      ...(targetDiscovery.targets || []).map((t) => t.root),
       ...Object.keys(prefs.workspaceIde || {}),
       ...(agentState?.workspaces || []),
     ].filter(Boolean)),
-  ].slice(0, 12);
+  ].slice(0, 16);
 
   return {
     unchanged: false,
     etag: combinedEtag,
     workspace: repoRoot,
+    anchorWorkspace: targetDiscovery.anchorRoot || canonicalizePath(anchorWs),
+    latestSessionTargetRoot: targetDiscovery.latestSessionTargetRoot || '',
+    hasMultipleProjects: Boolean(targetDiscovery.hasMultipleProjects),
+    targets: targetDiscovery.targets || [],
     conversationId: convId,
     recentWorkspaces,
     ides,
@@ -209,7 +247,7 @@ app.api('/api/file-diff', async (data) => {
   const relPath = String(data.path || '').trim();
   const oldPath = String(data.oldPath || '').trim();
   const scope = String(data.scope || 'git').trim();
-  const convId = String(app.config?.conversationId || data.conversationId || '').trim();
+  const convId = String(data.conversationId || app.config?.conversationId || '').trim();
   const turnParam = data.turn ? Number(data.turn) : null;
   const full = data.full === '1' || data.full === 'true';
 
@@ -274,17 +312,24 @@ app.api('/api/open-diff', async (data) => {
 app.api('/api/prefs', async (data) => {
   const saved = savePrefs(data || {});
   invalidateIdeCache();
+  if (data && data.maxStorageMb !== undefined) {
+    await runStorageCleanup({ mode: 'auto' });
+  }
   const ides = await detectIdes({ forceRefresh: true });
   const invalidCliPaths = Object.entries(saved.customCliPaths || {})
     .filter(([, p]) => p && !isExecutable(p))
     .map(([id]) => id);
-  return { ok: true, prefs: saved, ides, invalidCliPaths };
+  return { ok: true, prefs: saved, ides, invalidCliPaths, storage: getStorageStats() };
 }, 'POST');
+
+app.api('/api/storage', async () => getStorageStats(), 'GET');
+
+app.api('/api/storage-clean', async () => runStorageCleanup({ mode: 'manual' }), 'POST');
 
 app.api('/api/rewind', async (data) => {
   const workspace = String(data.workspace || '').trim();
   if (!workspace) return jsonError('缺少 workspace 参数', 400);
-  const convId = String(app.config?.conversationId || data.conversationId || '').trim();
+  const convId = String(data.conversationId || app.config?.conversationId || '').trim();
   const res = await rewindChanges({
     workspace,
     scope: String(data.scope || 'turn').trim(),
@@ -322,6 +367,14 @@ app.api('/api/impact', async (data) => {
     diffEtag: lastWorkspaceDiffEtag.get(wsCanon) || '',
   });
 }, 'GET');
+
+// Background proactive storage janitor (3s after startup + every 30m, unref'd so process exit is never blocked)
+setTimeout(() => {
+  runStorageCleanup({ mode: 'auto' }).catch(() => {});
+}, 3000).unref?.();
+setInterval(() => {
+  runStorageCleanup({ mode: 'auto' }).catch(() => {});
+}, 30 * 60 * 1000).unref?.();
 
 console.log('[agy-diff] sidecar starting');
 app.run();

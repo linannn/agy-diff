@@ -10,13 +10,15 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.mjs';
-import { resolveDataDir, resolveFallbackDataDir } from './prefs-store.mjs';
+import { getAllDataDirs, resolveDataDir } from './prefs-store.mjs';
 import { parseConversationTurns } from './transcript-tracker.mjs';
+import { isDirectMemberOfRoot } from './worktree-discovery.mjs';
 
 const execFileAsync = promisify(execFile);
 const MAX_BACKUP_BYTES = 4 * 1024 * 1024;
@@ -29,6 +31,12 @@ const indexFileCache = new Map(); // filePath -> { sig, entries, updatedAt }
 const undoFileCache = new Map(); // filePath -> { sig, records }
 const rewindInfoCache = new Map(); // cacheKey -> info
 const workspaceMutex = new Map(); // rootCanon -> Promise chain
+
+export function invalidateRewindCaches() {
+  indexFileCache.clear();
+  undoFileCache.clear();
+  rewindInfoCache.clear();
+}
 
 function withWorkspaceLock(rootCanon, fn) {
   const prev = workspaceMutex.get(rootCanon) || Promise.resolve();
@@ -52,18 +60,7 @@ export function isGitInternalPath(relPath) {
 }
 
 function getCandidateDataDirs() {
-  const dirs = [
-    resolveDataDir(),
-    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
-      ? join(
-          dirname(dirname(dirname(dirname(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR)))),
-          'plugin_data',
-          'agy-diff',
-        )
-      : '',
-    resolveFallbackDataDir(),
-  ].filter(Boolean);
-  return [...new Set(dirs)];
+  return getAllDataDirs();
 }
 
 function getPrimaryStorageDir() {
@@ -102,7 +99,17 @@ function storeBlob(storageDir, buf) {
   const blobsDir = join(storageDir, 'rewind-blobs');
   mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
   const blobPath = join(blobsDir, hash);
-  if (!existsSync(blobPath)) {
+  let touchedExisting = false;
+  if (existsSync(blobPath)) {
+    try {
+      const nowDate = new Date();
+      utimesSync(blobPath, nowDate, nowDate);
+      touchedExisting = true;
+    } catch {
+      touchedExisting = false;
+    }
+  }
+  if (!touchedExisting) {
     const tmp = `${blobPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
     try {
       writeFileSync(tmp, buf, { mode: 0o600 });
@@ -442,7 +449,7 @@ export function getRewindInfo(conversationId, workspaceRoot, turnsMeta = []) {
           ...t,
           ops: t.ops.filter((op) => {
             const rel = relative(rootCanon, op.absPath);
-            return isStrictSubpath(rel) && !isGitInternalPath(rel);
+            return isDirectMemberOfRoot(rootCanon, op.absPath) && !isGitInternalPath(rel);
           }),
         }))
         .filter((t) => t.ops.length > 0)
@@ -623,7 +630,7 @@ async function inspectGitPathStatus(rootCanon, relPath) {
   try {
     const { stdout } = await execFileAsync(
       'git',
-      ['--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'],
+      ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'],
       { cwd: rootCanon, maxBuffer: 4 * 1024 * 1024, timeout: 4000 },
     );
     const tokens = stdout.split('\0');
@@ -741,7 +748,7 @@ export async function rewindChanges({
           ...t,
           ops: t.ops.filter((op) => {
             const rel = relative(rootCanon, op.absPath);
-            return isStrictSubpath(rel) && !isGitInternalPath(rel);
+            return isDirectMemberOfRoot(rootCanon, op.absPath) && !isGitInternalPath(rel);
           }),
         }))
         .filter((t) => t.ops.length > 0);
@@ -846,7 +853,7 @@ export async function rewindChanges({
         }
       }
     } else {
-      // Git / Session single-file restore: resolve actual Git top-level so subdirectory workspaces align cleanly!
+      // Git / Session single-file restore: resolve actual Git top-level of the active target!
       if (!relPath) {
         return { ok: false, error: 'Git/会话视图仅支持单文件撤回，请点击具体文件上的撤回按钮' };
       }
@@ -858,7 +865,7 @@ export async function rewindChanges({
       if (!checked.ok) return { ok: false, error: checked.error };
 
       const gitRel = relative(gitRoot, checked.absPath).replace(/\\/g, '/');
-      if (!isStrictSubpath(gitRel) || isGitInternalPath(gitRel)) {
+      if (!isStrictSubpath(gitRel) || isGitInternalPath(gitRel) || !isDirectMemberOfRoot(gitRoot, checked.absPath)) {
         return { ok: false, error: '目标文件不在有效 Git 仓库工作树内' };
       }
 

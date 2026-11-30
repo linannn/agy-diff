@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 const ALLOWED_MODES = new Set(['cli', 'url']);
 const ALLOWED_JB_ARGS = new Set(['auto', 'always', 'never']);
 const ALLOWED_UI_LANGS = new Set(['auto', 'zh', 'en']);
+export const ALLOWED_MAX_STORAGE_MB = new Set([16, 32, 64, 128, 256]);
 export const ALLOWED_CLI_IDS = new Set([
   'vscode',
   'cursor',
@@ -44,12 +45,34 @@ export function resolveDataDir() {
   return resolveFallbackDataDir();
 }
 
+export function getAllDataDirs() {
+  if (process.env.PLUGIN_DATA && !process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+    return [process.env.PLUGIN_DATA];
+  }
+  if (process.env.AGY_DIFF_ISOLATED_DATA === '1') {
+    return [resolveDataDir()];
+  }
+  const dirs = [
+    resolveDataDir(),
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
+      ? join(
+          dirname(dirname(dirname(dirname(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR)))),
+          'plugin_data',
+          'agy-diff',
+        )
+      : '',
+    resolveFallbackDataDir(),
+  ].filter(Boolean);
+  return [...new Set(dirs)];
+}
+
 const DEFAULT_PREFS = {
   workspaceIde: {}, // { [repoRoot]: 'vscode' | 'cursor' | 'idea' | ... }
   defaultMode: 'cli', // 'cli' | 'url'
   jetbrainsProjectArg: 'auto', // 'auto' | 'always' | 'never'
   uiLang: 'auto', // 'auto' | 'zh' | 'en'
   autoRefresh: true,
+  maxStorageMb: 64, // 32 | 64 | 128 (rolling storage cap)
   customCliPaths: {}, // { [ideId]: '/custom/path/to/bin' }
   customIde: {
     enabled: false,
@@ -106,6 +129,9 @@ export function loadPrefs() {
             : DEFAULT_PREFS.jetbrainsProjectArg,
           uiLang: ALLOWED_UI_LANGS.has(parsed.uiLang) ? parsed.uiLang : DEFAULT_PREFS.uiLang,
           autoRefresh: typeof parsed.autoRefresh === 'boolean' ? parsed.autoRefresh : DEFAULT_PREFS.autoRefresh,
+          maxStorageMb: ALLOWED_MAX_STORAGE_MB.has(Number(parsed.maxStorageMb))
+            ? Number(parsed.maxStorageMb)
+            : DEFAULT_PREFS.maxStorageMb,
           workspaceIde: sanitizeStringMap(parsed.workspaceIde, { allowedValues: ALLOWED_IDE_IDS }),
           customCliPaths: sanitizeStringMap(parsed.customCliPaths, { allowedKeys: ALLOWED_CLI_IDS }),
           customIde: sanitizeCustomIde(parsed.customIde, DEFAULT_PREFS.customIde),
@@ -149,6 +175,9 @@ export function savePrefs(patch) {
       : current.jetbrainsProjectArg,
     uiLang: ALLOWED_UI_LANGS.has(patch.uiLang) ? patch.uiLang : current.uiLang,
     autoRefresh: typeof patch.autoRefresh === 'boolean' ? patch.autoRefresh : current.autoRefresh,
+    maxStorageMb: ALLOWED_MAX_STORAGE_MB.has(Number(patch.maxStorageMb))
+      ? Number(patch.maxStorageMb)
+      : current.maxStorageMb,
     workspaceIde: mergedWorkspaceIde,
     customCliPaths: mergedCustomCli,
     customIde: sanitizeCustomIde(patch.customIde, current.customIde),

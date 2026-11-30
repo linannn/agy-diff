@@ -27,9 +27,12 @@ When working with AI coding agents in **Antigravity**, reviewing what just chang
 - **Inline Tree-sitter AST Method Headers & Call-Impact Analysis**:
   - Extracts changed functions, methods, constructors, decorators, React `memo`/`forwardRef` components, class arrow fields, and Go generic receivers across **8 WASM grammars** and places them inline on each diff hunk header—plus automatic **inline method dividers** when a single hunk spans adjacent functions.
   - Click **`影响` (Impact)** on any changed function to inspect **who calls it across the workspace**: powered by `git grep` + Tree-sitter AST filtering (eliminating comment/string false positives), resolving each caller's enclosing method, separating business vs. test coverage, jumping directly to any caller in your IDE, or attaching the impact checklist straight to Agy to add missing tests.
-- **Turn Rewind Time-Machine (1-Click Undo Safety Net)**:
+- **Turn Rewind Time-Machine & Automatic Disk Quota Guard**:
   - A `PreToolUse` hook captures deduplicated, content-addressed pre-edit snapshots right before Agent mutations (with safe exact reverse-patch fallback for older turns and Git `HEAD` restore for working-tree files).
   - Rewind an **entire Agent turn** or any **single file** with inline confirmation, automatic pre-rewind Undo backups (`撤销回滚`), and one-click `告知 Agy` attachment to ask the agent to try a different approach.
+  - **Rolling Storage Cap & 1-Click Cleanup**: Dashcam-style rolling byte cap (default 64 MB, FIFO eviction only when exceeded—snapshots stay as long as they fit under the cap) prevents disk bloat, paired with live usage stats and a **Clear Now** button in Settings.
+- **Worktree & Multi-Project Session Switcher (`.worktree/*`)**:
+  - Automatically discovers linked and nested Git worktrees (`.worktree/<branch>`, `.worktrees/*`, `worktrees/*`) plus any external repositories edited in the current conversation, auto-follows the worktree/repo your current session is actively editing, and routes IDE jumps and native diffs directly to your standalone worktree IDE window.
 - **One-Click Jump, Native IDE Diff & Agy Integration**:
   - Click any line number or inline `ƒ method()` header to jump directly to `file:line:col` in your editor.
   - Launch native side-by-side diffs (`code --diff`, `cursor --diff`, `idea diff`, `zed --diff`, etc.) including new, renamed, and deleted files.

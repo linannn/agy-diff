@@ -54,6 +54,10 @@ import { createTranslator, resolveUiLang } from './i18n.js';
   const state = {
     workspace: '',
     clientWorkspace: '',
+    extraClientWorkspaces: [],
+    anchorWorkspace: '',
+    lastConvId: '',
+    manualTargetByConv: new Map(), // convKey -> targetRootPath
     selectedIde: '',
     savedIde: '',
     mode: 'cli',
@@ -68,6 +72,9 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     showSettings: false,
     showCliOverrides: false,
     settingsDraft: null,
+    storageStats: null,
+    storageLoading: false,
+    storageCleaning: false,
     showWsEditor: false,
     loading: false,
     etag: '',
@@ -356,6 +363,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       defaultMode: prefs.defaultMode || state.mode || 'cli',
       jetbrainsProjectArg: prefs.jetbrainsProjectArg || state.jetbrainsProjectArg || 'auto',
       uiLang: prefs.uiLang || state.uiLang || 'auto',
+      maxStorageMb: Number(prefs.maxStorageMb) || 64,
       customCliPaths: cliPaths,
       customIde: {
         enabled: Boolean(prefs.customIde?.enabled),
@@ -368,12 +376,72 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     state.commentTarget = null;
     state.showSettings = true;
     renderChrome();
+    fetchStorageStats();
+  }
+
+  function formatBytes(bytes) {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) {
+      const kb = n / 1024;
+      return `${kb >= 10 ? Math.round(kb) : kb.toFixed(1)} KB`;
+    }
+    const mb = n / (1024 * 1024);
+    return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+  }
+
+  async function fetchStorageStats() {
+    if (state.storageLoading) return;
+    state.storageLoading = true;
+    try {
+      const res = await apiGet('/api/storage');
+      if (res && res.ok) state.storageStats = res;
+    } catch {
+      // ignore
+    } finally {
+      state.storageLoading = false;
+      if (state.showSettings) renderChrome();
+    }
+  }
+
+  async function triggerStorageClean() {
+    if (state.storageCleaning) return;
+    state.storageCleaning = true;
+    renderChrome();
+    try {
+      const res = await apiPost('/api/storage-clean', {});
+      state.storageCleaning = false;
+      if (res && res.ok) {
+        if (res.stats) state.storageStats = res.stats;
+        const msg = res.freedBytes > 0
+          ? t('toastStorageCleaned', { freed: formatBytes(res.freedBytes) })
+          : t('toastStorageCleanEmpty', { after: formatBytes(res.afterBytes || 0) });
+        showToast({ ok: true, text: msg, cmd: '' }, { autoHideMs: 4000 });
+        state.etag = '';
+        await loadDiff({ force: true });
+      } else {
+        showToast({ ok: false, text: t('toastStorageCleanErr', { err: res?.error || t('unknownErr') }), cmd: '' });
+        renderChrome();
+      }
+    } catch (err) {
+      state.storageCleaning = false;
+      showToast({ ok: false, text: t('toastStorageCleanErr', { err: err?.message || err }), cmd: '' });
+      renderChrome();
+    }
   }
 
   function effectiveScope() {
     if (state.scope !== 'auto') return state.scope;
     if (state.data?.turnView?.hasTurns) return 'turn';
     return 'git';
+  }
+
+  function activeConvId() {
+    return window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || '';
+  }
+
+  function convTargetKey() {
+    return activeConvId() || '__default__';
   }
 
   function activeTurnNumber() {
@@ -480,11 +548,32 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     }
   }
 
-  async function loadDiff({ workspaceOverride, force = false } = {}) {
+  async function loadDiff({ targetOverride, anchorOverride, force = false } = {}) {
     const seq = ++loadSeq;
-    const switchingWs = workspaceOverride !== undefined && workspaceOverride !== state.workspace;
-    if (switchingWs) {
+    const convId = activeConvId();
+    const cKey = convId || '__default__';
+    if (convId !== state.lastConvId) {
+      state.lastConvId = convId;
       state.selectedTurn = null;
+      state.rewindConfirm = null;
+      state.commentTarget = null;
+      state.etag = '';
+    }
+    if (anchorOverride !== undefined && anchorOverride) {
+      state.clientWorkspace = anchorOverride;
+      state.anchorWorkspace = anchorOverride;
+    }
+    if (targetOverride !== undefined) {
+      if (targetOverride) state.manualTargetByConv.set(cKey, targetOverride);
+      else state.manualTargetByConv.delete(cKey);
+    }
+    const manualTarget = state.manualTargetByConv.get(cKey) || '';
+    const anchor = state.clientWorkspace || state.anchorWorkspace || '';
+    const switchingTarget = (targetOverride !== undefined && targetOverride !== state.workspace)
+      || (anchorOverride !== undefined && anchorOverride !== state.workspace);
+    if (switchingTarget) {
+      state.selectedTurn = null;
+      state.rewindConfirm = null;
       state.etag = '';
     }
     if (force) {
@@ -492,13 +581,16 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       render();
     }
     try {
-      const ws = workspaceOverride !== undefined ? workspaceOverride : (state.workspace || state.clientWorkspace);
-      const convId = window.sidecar?.conversationId || new URLSearchParams(location.search).get('conversationId') || '';
       const qs = new URLSearchParams();
-      if (ws) qs.set('workspace', ws);
+      if (anchor) qs.set('anchor', anchor);
+      if (state.extraClientWorkspaces.length > 0) {
+        qs.set('extraAnchors', JSON.stringify(state.extraClientWorkspaces));
+      }
+      if (manualTarget) qs.set('target', manualTarget);
+      if (!anchor && !manualTarget && state.workspace) qs.set('anchor', state.workspace);
       if (convId) qs.set('conversationId', convId);
       if (state.selectedTurn) qs.set('turn', String(state.selectedTurn));
-      if (!force && state.etag && workspaceOverride === undefined) {
+      if (!force && state.etag && targetOverride === undefined && anchorOverride === undefined) {
         qs.set('etag', state.etag);
       }
       const res = await apiGet(`/api/diff?${qs.toString()}`);
@@ -516,7 +608,11 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       const prevTurnEtag = state.data?.turnView?.etag || '';
       state.data = res;
       state.etag = res.etag || '';
-      state.workspace = res.workspace || ws || '';
+      state.anchorWorkspace = res.anchorWorkspace || anchor || res.workspace || '';
+      state.workspace = res.workspace || manualTarget || anchor || '';
+      if (manualTarget && res.workspace !== manualTarget && !(res.targets || []).some((t) => t.root === manualTarget) && res.diff?.ok !== false) {
+        state.manualTargetByConv.delete(cKey);
+      }
       state.savedIde = res.savedIde || '';
       if (res.prefs) {
         state.mode = res.prefs.defaultMode || 'cli';
@@ -991,7 +1087,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       <div class="settings-head">
         <div class="settings-head-left">
           <span class="settings-title">${esc(t('settingsHeading'))}</span>
-          <span class="version-tag">v2.0</span>
+          <span class="version-tag">v2.1</span>
         </div>
         <button class="btn btn-ghost" id="btn-close-settings" title="${esc(t('settingsCloseTitle'))}">✕</button>
       </div>
@@ -1024,6 +1120,32 @@ import { createTranslator, resolveUiLang } from './i18n.js';
           </div>
           <span class="hint">${esc(jbHintMap[draft.jetbrainsProjectArg] || jbHintMap.auto)}</span>
         </div>` : ''}
+      </div>
+
+      <div class="settings-section">
+        ${(() => {
+          const st = state.storageStats;
+          const capMb = Number(draft.maxStorageMb) || 64;
+          const usageText = st
+            ? `${formatBytes(st.totalBytes)} / ${capMb} MB`
+            : t('storageLoading');
+          const default64Label = activeLang() === 'zh' ? '64 MB（默认）' : '64 MB (Default)';
+          return `<div class="storage-row">
+            <span class="setting-label">${esc(t('storageUsageLabel'))}</span>
+            <div class="storage-row-right">
+              <span class="storage-usage">${esc(usageText)}</span>
+              <button class="btn-clean" id="btn-clean-storage" ${state.storageCleaning ? 'disabled' : ''} title="${esc(t('storageCleanTitle'))}">${esc(state.storageCleaning ? t('storageCleaningBtn') : t('storageCleanBtn'))}</button>
+            </div>
+          </div>
+          <div class="setting-item">
+            <span class="setting-label">${esc(t('storageCapLabel'))}</span>
+            <div class="seg-control seg-3">
+              <button class="seg-btn ${capMb === 32 ? 'active' : ''}" data-set-quota="32">32 MB</button>
+              <button class="seg-btn ${capMb === 64 ? 'active' : ''}" data-set-quota="64">${esc(default64Label)}</button>
+              <button class="seg-btn ${capMb === 128 ? 'active' : ''}" data-set-quota="128">128 MB</button>
+            </div>
+          </div>`;
+        })()}
       </div>
 
       <div class="settings-accordion ${state.showCliOverrides ? 'open' : ''}">
@@ -1583,6 +1705,29 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         </div>` : ''}`
       : '';
 
+    const targets = state.data?.targets || [];
+    const hasMultiProjects = Boolean(state.data?.hasMultipleProjects);
+    const formatTargetOption = (tgt) => {
+      const count = scopeInfo.scope === 'git'
+        ? (tgt.dirtyCount || 0)
+        : (tgt.sessionCount || tgt.dirtyCount || 0);
+      const countSuffix = count > 0 ? ` (${count})` : '';
+      if (tgt.kind === 'worktree') {
+        const branchPart = tgt.branch && tgt.branch !== tgt.worktreeName ? ` · ${tgt.branch}` : '';
+        const repoSuffix = hasMultiProjects ? ` · ${tgt.repoName}` : '';
+        return `⎇ ${tgt.worktreeName}${branchPart}${repoSuffix}${countSuffix}`;
+      }
+      const branchPart = tgt.branch ? ` · ${tgt.branch}` : '';
+      return `${tgt.repoName}${branchPart}${countSuffix}`;
+    };
+    const targetPillHtml = targets.length > 1
+      ? `<div class="target-picker" title="${esc(t('selectTargetTitle', { path: state.workspace }))}">
+          <select class="target-select" id="sel-target" aria-label="${esc(t('selectTargetAria'))}">
+            ${targets.map((tgt) => `<option value="${esc(tgt.root)}" ${tgt.root === state.workspace ? 'selected' : ''}>${esc(formatTargetOption(tgt))}</option>`).join('')}
+          </select>
+        </div>`
+      : `<span class="branch-pill" title="${esc(state.workspace)}">${esc(repoName)}${diff?.branch ? ` · ${esc(diff.branch)}` : ''}</span>`;
+
     chromeHost.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px">
       <div class="topbar">
         <div class="topbar-left">
@@ -1590,7 +1735,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
             <span class="status-dot ${selectedDotCls}"></span>
             <select class="ide-select" id="sel-ide" aria-label="${esc(t('selectIdeAria'))}">${ideOptionsHtml}</select>
           </div>
-          <span class="branch-pill" title="${esc(state.workspace)}">${esc(repoName)}${diff?.branch ? ` · ${esc(diff.branch)}` : ''}</span>
+          ${targetPillHtml}
         </div>
         <div class="topbar-actions">
           <button class="icon-btn ${state.autoRefresh ? 'active' : ''}" id="btn-auto" title="${esc(state.autoRefresh ? t('autoRefreshOn') : t('autoRefreshOff'))}">
@@ -1682,12 +1827,16 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       }
     });
 
-    // Delegated change handler (IDE selector & Turn selector)
+    // Delegated change handler (IDE selector, Target switcher & Turn selector)
     rootEl.addEventListener('change', (e) => {
       const target = e.target;
       if (!target) return;
       if (target.id === 'sel-ide' && target.value) {
         selectIde(target.value);
+      } else if (target.id === 'sel-target' && target.value) {
+        state.commentTarget = null;
+        state.rewindConfirm = null;
+        loadDiff({ targetOverride: target.value, force: true });
       } else if (target.id === 'sel-turn') {
         state.selectedTurn = Number(target.value) || null;
         state.commentTarget = null;
@@ -1705,7 +1854,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         const val = target.value.trim();
         if (val) {
           state.showWsEditor = false;
-          loadDiff({ workspaceOverride: val, force: true });
+          loadDiff({ anchorOverride: val, targetOverride: val, force: true });
         }
       } else if (target.id === 'comment-textarea') {
         if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -1772,6 +1921,10 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         renderChrome();
         return;
       }
+      if (btn.id === 'btn-clean-storage') {
+        triggerStorageClean();
+        return;
+      }
       if (btn.id === 'btn-reset-settings' && state.settingsDraft) {
         const clearedCli = {};
         for (const k of Object.keys(state.settingsDraft.customCliPaths || {})) clearedCli[k] = '';
@@ -1780,6 +1933,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
           defaultMode: 'cli',
           jetbrainsProjectArg: 'auto',
           uiLang: 'auto',
+          maxStorageMb: 64,
           customCliPaths: clearedCli,
           customIde: { enabled: false, name: t('customIdeDefaultName'), jumpCmd: '', diffCmd: '' },
         };
@@ -1797,6 +1951,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
           defaultMode: draft.defaultMode,
           jetbrainsProjectArg: draft.jetbrainsProjectArg,
           uiLang: draft.uiLang || 'auto',
+          maxStorageMb: Number(draft.maxStorageMb) || 64,
           customCliPaths,
           customIde: {
             enabled: Boolean(draft.customIde.enabled),
@@ -1810,6 +1965,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
           state.mode = payload.defaultMode;
           state.jetbrainsProjectArg = payload.jetbrainsProjectArg;
           state.uiLang = payload.uiLang;
+          if (res.storage) state.storageStats = res.storage;
           state.showSettings = false;
           state.settingsDraft = null;
           if (state.data && res.ides) {
@@ -1852,6 +2008,12 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         renderChrome();
         return;
       }
+      const setQuota = btn.getAttribute('data-set-quota');
+      if (setQuota && state.settingsDraft) {
+        state.settingsDraft.maxStorageMb = Number(setQuota) || 64;
+        renderChrome();
+        return;
+      }
       const presetKey = btn.getAttribute('data-preset-ide');
       if (presetKey && CUSTOM_IDE_PRESETS[presetKey] && state.settingsDraft) {
         state.settingsDraft.customIde = {
@@ -1867,24 +2029,28 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         const val = document.getElementById('ws-input')?.value?.trim();
         if (val) {
           state.showWsEditor = false;
-          loadDiff({ workspaceOverride: val, force: true });
+          loadDiff({ anchorOverride: val, targetOverride: val, force: true });
         }
         return;
       }
       if (btn.id === 'btn-view-mode') {
+        const hadConfirm = Boolean(state.rewindConfirm);
         state.viewMode = state.viewMode === 'diff' ? 'outline' : 'diff';
         state.collapsedByUser.clear();
         state.expandedByUser.clear();
         state.openOutlines.clear();
         state.commentTarget = null;
         state.rewindConfirm = null;
-        renderFiles();
+        if (hadConfirm) render();
+        else renderFiles();
         return;
       }
       if (btn.id === 'btn-hide-noise') {
+        const hadConfirm = Boolean(state.rewindConfirm);
         state.hideNoise = !state.hideNoise;
         state.rewindConfirm = null;
-        renderFiles();
+        if (hadConfirm) render();
+        else renderFiles();
         return;
       }
       if (btn.id === 'btn-comment-cancel') {
@@ -2081,12 +2247,19 @@ import { createTranslator, resolveUiLang } from './i18n.js';
 
   if (typeof window.sidecar?.onWorkspaceChange === 'function') {
     window.sidecar.onWorkspaceChange((uris) => {
-      const nextWs = Array.isArray(uris) && uris[0] ? uriToPath(uris[0]) : '';
-      if (nextWs && nextWs !== state.clientWorkspace) {
+      const paths = Array.isArray(uris) ? uris.map(uriToPath).filter(Boolean) : [];
+      const nextWs = paths[0] || '';
+      const nextExtras = paths.slice(1);
+      const extrasChanged = nextExtras.join('\0') !== state.extraClientWorkspaces.join('\0');
+      if (nextWs && (nextWs !== state.clientWorkspace || extrasChanged)) {
         state.clientWorkspace = nextWs;
+        state.extraClientWorkspaces = nextExtras;
+        state.anchorWorkspace = nextWs;
+        state.manualTargetByConv.clear();
         state.selectedTurn = null;
+        state.rewindConfirm = null;
         state.etag = '';
-        loadDiff({ workspaceOverride: nextWs, force: true });
+        loadDiff({ anchorOverride: nextWs, force: true });
       }
     });
   }
@@ -2118,14 +2291,20 @@ import { createTranslator, resolveUiLang } from './i18n.js';
           window.sidecar.getWorkspaceUris(),
           new Promise((r) => setTimeout(() => r([]), 500)),
         ]);
-        if (Array.isArray(uris) && uris[0]) {
-          state.clientWorkspace = uriToPath(uris[0]);
+        const paths = Array.isArray(uris) ? uris.map(uriToPath).filter(Boolean) : [];
+        if (paths[0]) {
+          state.clientWorkspace = paths[0];
+          state.extraClientWorkspaces = paths.slice(1);
         }
+      }
+      if (!state.clientWorkspace) {
+        const urlWs = new URLSearchParams(location.search).get('workspace') || '';
+        if (urlWs) state.clientWorkspace = urlWs;
       }
     } catch {
       // ignore
     }
-    await loadDiff({ workspaceOverride: state.clientWorkspace || undefined, force: true });
+    await loadDiff({ anchorOverride: state.clientWorkspace || undefined, force: true });
     schedulePoll();
   })();
 })();

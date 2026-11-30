@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { extractAstSymbols } from './ast-parser.mjs';
 import { highlightHunks } from './highlighter.mjs';
 import { annotateHunksWithSymbols } from './hunk-annotator.mjs';
 import { canonicalizePath, resolvePathInsideRoot } from './path-safety.mjs';
+import { listDirectNestedWorktreePrefixesSync } from './worktree-discovery.mjs';
 
 const execFileAsync = promisify(execFile);
 const EMPTY_TREE_HASH = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -299,9 +300,19 @@ function safeReadRepoTextFile(repoRoot, relPath, absPath) {
   }
 }
 
+function isPathCoveredByChildWorktree(relPath, childRelPrefixes) {
+  if (!childRelPrefixes || childRelPrefixes.length === 0) return false;
+  const norm = String(relPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  for (const prefix of childRelPrefixes) {
+    if (norm === prefix || norm.startsWith(`${prefix}/`)) return true;
+  }
+  return false;
+}
+
 /**
- * Lightweight workspace summary: returns file list + AST-extracted changed symbols
+ * Lightweight single-target workspace summary: returns file list + AST-extracted changed symbols
  * + Shiki-highlighted top-6 previews without inlining huge lockfiles/diffs.
+ * Ignores any nested `.worktree/*` child Git checkouts when viewing the parent root repo.
  */
 export async function analyzeWorkspaceDiff(workspaceDir, opts = {}) {
   const dir = canonicalizePath(workspaceDir);
@@ -314,12 +325,13 @@ export async function analyzeWorkspaceDiff(workspaceDir, opts = {}) {
     return { ok: false, workspace: dir, isGitRepo: false, error: '当前目录不是 Git 仓库', files: [], etag: '' };
   }
   const repoRoot = canonicalizePath(topRes.stdout.trim());
+  const childWorktreePrefixes = listDirectNestedWorktreePrefixesSync(repoRoot);
 
   // Fast idle-poll pre-check: avoid spawning a multi-MB `git diff HEAD` every 2.5s when nothing changed!
   const [headRevRes, branchRes, statusRes, indexPathRes] = await Promise.all([
     runGit(repoRoot, ['rev-parse', '--verify', 'HEAD']),
     runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
-    runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall']),
+    runGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall']),
     runGit(repoRoot, ['rev-parse', '--git-path', 'index']),
   ]);
 
@@ -331,12 +343,20 @@ export async function analyzeWorkspaceDiff(workspaceDir, opts = {}) {
   }
 
   const statusStdout = statusRes.ok ? statusRes.stdout : '';
-  const { statusMap, renameMap } = parseStatusMapZ(statusStdout);
+  const { statusMap: rawStatusMap, renameMap: rawRenameMap } = parseStatusMapZ(statusStdout);
+  const statusMap = new Map();
+  const renameMap = new Map();
+  for (const [relPath, code] of rawStatusMap.entries()) {
+    if (isPathCoveredByChildWorktree(relPath, childWorktreePrefixes)) continue;
+    statusMap.set(relPath, code);
+    if (rawRenameMap.has(relPath)) renameMap.set(relPath, rawRenameMap.get(relPath));
+  }
 
   let indexMtime = '0';
   if (indexPathRes.ok && indexPathRes.stdout.trim()) {
     try {
-      const idxAbs = join(repoRoot, indexPathRes.stdout.trim());
+      // `git rev-parse --git-path index` returns an absolute path inside `.git/worktrees/<name>/index` for worktrees!
+      const idxAbs = resolve(repoRoot, indexPathRes.stdout.trim());
       if (existsSync(idxAbs)) indexMtime = String(statSync(idxAbs).mtimeMs);
     } catch {
       // ignore
@@ -388,27 +408,32 @@ export async function analyzeWorkspaceDiff(workspaceDir, opts = {}) {
     };
   }
 
-  // Only spawn full `git diff` when the workspace fingerprint actually changed!
-  let diffRes;
+  let diffRes = null;
   let diffTooLarge = false;
-  if (headCommit === 'UNBORN') {
-    diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, EMPTY_TREE_HASH]);
-    if (!diffRes.ok) diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS]);
-  } else {
-    diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, 'HEAD']);
-    if (!diffRes.ok) {
-      if (isUnbornHeadError(diffRes)) {
-        diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, EMPTY_TREE_HASH]);
-      } else if (diffRes.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(diffRes.stderr)) {
-        diffTooLarge = true;
+  if (statusMap.size > 0) {
+    if (headCommit === 'UNBORN') {
+      diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, EMPTY_TREE_HASH]);
+      if (!diffRes.ok) diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS]);
+    } else {
+      diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, 'HEAD']);
+      if (!diffRes.ok) {
+        if (isUnbornHeadError(diffRes)) {
+          diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, EMPTY_TREE_HASH]);
+        } else if (diffRes.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(diffRes.stderr)) {
+          diffTooLarge = true;
+        }
       }
     }
   }
   const diffStdout = diffRes?.stdout || '';
 
   const parsedMap = parseUnifiedDiff(diffStdout);
+  for (const k of [...parsedMap.keys()]) {
+    if (isPathCoveredByChildWorktree(k, childWorktreePrefixes)) {
+      parsedMap.delete(k);
+    }
+  }
 
-  // If git diff exceeded 12MB maxBuffer, still list changed files from `statusMap` so user can expand them lazily!
   if (diffTooLarge) {
     for (const [relPath, code] of statusMap.entries()) {
       if (code !== '??' && !parsedMap.has(relPath)) {
@@ -423,8 +448,7 @@ export async function analyzeWorkspaceDiff(workspaceDir, opts = {}) {
     }
   }
 
-  // Include untracked text files (and safe metadata for binary/oversized untracked files)
-  const untrackedContentMap = new Map(); // relPath -> { lineCount, content }
+  const untrackedContentMap = new Map();
   for (const [relPath, code] of statusMap.entries()) {
     if (code === '??' && !parsedMap.has(relPath)) {
       const absPath = join(repoRoot, relPath);
@@ -565,7 +589,6 @@ export async function analyzeWorkspaceDiff(workspaceDir, opts = {}) {
     });
   }
 
-  // Sort: Agent-touched code files first -> normal code files -> generated/deleted files last
   files.sort((a, b) => {
     const rank = (f) => {
       if (f.isDeleted) return 3;
@@ -577,7 +600,6 @@ export async function analyzeWorkspaceDiff(workspaceDir, opts = {}) {
     return r !== 0 ? r : a.path.localeCompare(b.path);
   });
 
-  // Inline compact Shiki-highlighted & symbol-annotated previewDiff for the top `inlineLimit` code files
   const inlineLimit = opts.inlinePreviewFiles ?? 6;
   const previewLineCap = opts.previewLines ?? 60;
   let inlinedCount = 0;
@@ -676,7 +698,6 @@ export async function getSingleFileDiff(workspaceDir, relPath, { maxLines = 200,
   }
   const repoRoot = canonicalizePath(topRes.stdout.trim());
 
-  // Validate leaf pathspec without rewriting in-repo symlinks, AND verify real target stays inside repoRoot
   const leafCheck = resolvePathInsideRoot(repoRoot, relPath, { allowMissing: true, resolveLeafSymlink: false });
   if (!leafCheck.ok) {
     return { ok: false, error: leafCheck.error };

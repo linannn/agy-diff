@@ -13,15 +13,19 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024; // 2 MB per pre-edit snapshot
-const MAX_CHECKPOINTS = 400;
-const COMPACT_TRIGGER_LINES = 520;
-const MAX_BLOBS_BEFORE_GC = 320;
+const MAX_CHECKPOINTS = 2000;
+const COMPACT_TRIGGER_LINES = 2400;
+const MAX_BLOBS_BEFORE_GC = 160;
+const GC_INTERVAL_MS = 60 * 60 * 1000; // Periodic hourly budget check even when blob count is small
+const DEFAULT_MAX_STORAGE_MB = 64;
+const UNDO_TTL_MS = 60 * 60 * 1000;
 const BLOB_GC_GRACE_MS = 120 * 1000; // Never delete blobs newer than 2 minutes (concurrent hooks/undo safety)
 const STALE_LOCK_MS = 30 * 1000;
 const realpathNative = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
@@ -186,9 +190,44 @@ function tryWithExclusiveLock(lockFile, fn) {
   }
 }
 
+function loadMaxStorageMb(dataDir) {
+  const candidates = [
+    join(dataDir, 'prefs.json'),
+    join(dirname(dirname(dataDir)), 'sidecar_data', 'agy-diff', 'diff_panel', 'data', 'prefs.json'),
+  ];
+  let best = null;
+  let bestMtime = -1;
+  for (const p of candidates) {
+    try {
+      if (!existsSync(p)) continue;
+      const st = statSync(p);
+      if (st.mtimeMs > bestMtime) {
+        best = JSON.parse(readFileSync(p, 'utf-8'));
+        bestMtime = st.mtimeMs;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const maxMb = Number(best?.maxStorageMb);
+  return [16, 32, 64, 128, 256].includes(maxMb) ? maxMb : DEFAULT_MAX_STORAGE_MB;
+}
+
 function maybeCompactAndGc(dataDir) {
   const jsonlFile = join(dataDir, 'rewind-index.jsonl');
   const blobsDir = join(dataDir, 'rewind-blobs');
+  const lastGcFile = join(dataDir, '.last-gc');
+  const now = Date.now();
+
+  const needPeriodicGc = (() => {
+    try {
+      if (!existsSync(lastGcFile)) return true;
+      const st = statSync(lastGcFile);
+      return now - st.mtimeMs >= GC_INTERVAL_MS;
+    } catch {
+      return true;
+    }
+  })();
   const needCompact = (() => {
     try {
       if (!existsSync(jsonlFile)) return false;
@@ -205,73 +244,131 @@ function maybeCompactAndGc(dataDir) {
       return false;
     }
   })();
-  if (!needCompact && !needGc) return;
+  if (!needPeriodicGc && !needCompact && !needGc) return;
+
+  const maxBytes = loadMaxStorageMb(dataDir) * 1024 * 1024;
 
   tryWithExclusiveLock(join(dataDir, '.rewind-gc.lock'), () => {
+    const blobSizes = new Map();
+    if (existsSync(blobsDir)) {
+      for (const name of readdirSync(blobsDir)) {
+        if (name.includes('.tmp.')) continue;
+        try {
+          const st = lstatSync(join(blobsDir, name));
+          if (!st.isSymbolicLink() && st.isFile()) {
+            blobSizes.set(name, { size: st.size, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const keep = new Set();
+    let usedBytes = 0;
+
+    // 1. Read active Undo records (<1h) read-only so Sidecar owns rewind-undo.json mutations without cross-process clobbering
+    const undoFile = join(dataDir, 'rewind-undo.json');
+    if (existsSync(undoFile)) {
+      try {
+        const parsedUndo = JSON.parse(readFileSync(undoFile, 'utf-8'));
+        const rawRecords = Array.isArray(parsedUndo?.records) ? parsedUndo.records : [];
+        const activeUndo = rawRecords.filter((r) => r && !r.consumed && (Number(r.ts) || 0) >= now - UNDO_TTL_MS);
+        for (const rec of activeUndo) {
+          for (const f of rec?.files || []) {
+            if (f?.blobHash && !keep.has(f.blobHash)) {
+              keep.add(f.blobHash);
+              usedBytes += blobSizes.get(f.blobHash)?.size || 0;
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 2. Filter checkpoints by TTL + count + byte quota (newest-first!)
     let entries = [];
     if (existsSync(jsonlFile)) {
       const lines = readFileSync(jsonlFile, 'utf-8').split('\n').filter(Boolean);
+      const rawEntries = [];
       for (const line of lines) {
         try {
           const parsed = JSON.parse(line);
-          if (parsed && typeof parsed.absPath === 'string') entries.push(parsed);
+          if (parsed && typeof parsed.absPath === 'string') rawEntries.push(parsed);
         } catch {
           // ignore partial line
         }
       }
-      if (entries.length > COMPACT_TRIGGER_LINES) {
-        entries = entries.slice(-MAX_CHECKPOINTS);
-        const tmp = `${jsonlFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+
+      const bounded = rawEntries.slice(-MAX_CHECKPOINTS);
+
+      // Admit newest checkpoints first within `maxBytes` (strict dashcam FIFO rolling cap!)
+      const admittedNewestFirst = [];
+      let budgetExhausted = false;
+      for (let i = bounded.length - 1; i >= 0; i--) {
+        if (budgetExhausted) break;
+        const e = bounded[i];
+        const h = e?.blobHash;
+        const marginal = h && !keep.has(h) ? (blobSizes.get(h)?.size ?? (Number(e.size) || 0)) : 0;
+        if (marginal > 0 && usedBytes + marginal > maxBytes) {
+          budgetExhausted = true;
+          break;
+        }
+        if (h) keep.add(h);
+        usedBytes += marginal;
+        admittedNewestFirst.push(e);
+      }
+      entries = admittedNewestFirst.reverse();
+
+      if (entries.length !== rawEntries.length || rawEntries.length > COMPACT_TRIGGER_LINES) {
+        const tmp = `${jsonlFile}.tmp.${process.pid}.${now}.${Math.random().toString(16).slice(2, 8)}`;
         try {
-          writeFileSync(tmp, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', { encoding: 'utf-8', mode: 0o600 });
-          renameSync(tmp, jsonlFile);
+          if (entries.length === 0) {
+            rmSync(jsonlFile, { force: true });
+          } else {
+            writeFileSync(tmp, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', { encoding: 'utf-8', mode: 0o600 });
+            renameSync(tmp, jsonlFile);
+          }
         } catch {
           try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
         }
       }
     }
 
-    if (existsSync(blobsDir)) {
-      const files = readdirSync(blobsDir);
-      if (files.length <= MAX_BLOBS_BEFORE_GC) return;
-
-      const keep = new Set();
-      for (const e of entries) {
-        if (e?.blobHash) keep.add(e.blobHash);
-      }
-      // Preserve legacy rewind-index.json & rewind-undo.json hashes
-      for (const metaName of ['rewind-index.json', 'rewind-undo.json']) {
-        const metaFile = join(dataDir, metaName);
-        if (!existsSync(metaFile)) continue;
-        try {
-          const parsed = JSON.parse(readFileSync(metaFile, 'utf-8'));
-          for (const e of parsed?.entries || []) {
-            if (e?.blobHash) keep.add(e.blobHash);
-          }
-          for (const rec of parsed?.records || []) {
-            for (const f of rec?.files || []) {
-              if (f?.blobHash) keep.add(f.blobHash);
-            }
-          }
-        } catch {
-          // ignore
+    // 3. Preserve legacy `rewind-index.json` hashes if file still exists
+    const legacyIndex = join(dataDir, 'rewind-index.json');
+    if (existsSync(legacyIndex)) {
+      try {
+        const parsed = JSON.parse(readFileSync(legacyIndex, 'utf-8'));
+        for (const e of parsed?.entries || []) {
+          if (e?.blobHash) keep.add(e.blobHash);
         }
+      } catch {
+        // ignore
       }
+    }
 
-      const now = Date.now();
-      for (const name of files) {
-        if (name.includes('.tmp.')) continue; // Never unlink in-flight temp blobs
+    // 4. Sweep unreferenced blobs (re-statting mtimeMs right before unlink for concurrent writers)
+    if (existsSync(blobsDir)) {
+      for (const [name, info] of blobSizes.entries()) {
         if (keep.has(name)) continue;
+        if (now - info.mtimeMs < BLOB_GC_GRACE_MS) continue;
         const p = join(blobsDir, name);
         try {
-          const st = lstatSync(p);
-          // Grace window protects freshly written sibling/undo blobs before their index lands
-          if (now - st.mtimeMs < BLOB_GC_GRACE_MS) continue;
+          const fresh = lstatSync(p);
+          if (Date.now() - fresh.mtimeMs < BLOB_GC_GRACE_MS) continue;
           rmSync(p, { force: true });
         } catch {
           // ignore
         }
       }
+    }
+
+    try {
+      writeFileSync(lastGcFile, String(now), { encoding: 'utf-8', mode: 0o600 });
+    } catch {
+      // ignore
     }
   });
 }
@@ -314,7 +411,17 @@ function capturePreEditSnapshot(dataDir, { convId, candidateWorkspaces, targetPa
       const blobsDir = join(dataDir, 'rewind-blobs');
       mkdirSync(blobsDir, { recursive: true, mode: 0o700 });
       const blobPath = join(blobsDir, blobHash);
-      if (!existsSync(blobPath)) {
+      let touchedExisting = false;
+      if (existsSync(blobPath)) {
+        try {
+          const nowDate = new Date();
+          utimesSync(blobPath, nowDate, nowDate);
+          touchedExisting = true;
+        } catch {
+          touchedExisting = false;
+        }
+      }
+      if (!touchedExisting) {
         const tmpBlob = `${blobPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
         try {
           writeFileSync(tmpBlob, buf, { mode: 0o600 });
@@ -346,7 +453,22 @@ function capturePreEditSnapshot(dataDir, { convId, candidateWorkspaces, targetPa
   try {
     const jsonlFile = join(dataDir, 'rewind-index.jsonl');
     mkdirSync(dirname(jsonlFile), { recursive: true, mode: 0o700 });
-    appendFileSync(jsonlFile, JSON.stringify(entry) + '\n', { encoding: 'utf-8', mode: 0o600 });
+    const lockFile = join(dataDir, '.rewind-gc.lock');
+    const lineStr = JSON.stringify(entry) + '\n';
+    // Serialize append against concurrent GC `renameSync` so lines never land on a replaced inode
+    let appended = false;
+    const deadline = Date.now() + 150;
+    while (!appended && Date.now() <= deadline) {
+      appended = tryWithExclusiveLock(lockFile, () => {
+        appendFileSync(jsonlFile, lineStr, { encoding: 'utf-8', mode: 0o600 });
+      });
+      if (!appended) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      }
+    }
+    if (!appended) {
+      appendFileSync(jsonlFile, lineStr, { encoding: 'utf-8', mode: 0o600 });
+    }
     maybeCompactAndGc(dataDir);
   } catch {
     // never block tool execution
