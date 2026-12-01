@@ -3,17 +3,9 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { analyzeWorkspaceDiff, getSingleFileDiff } from './diff-engine.mjs';
-import {
-  detectIdes,
-  detectOpenWorkspacesByIde,
-  invalidateIdeCache,
-  isExecutable,
-  jumpToIde,
-  matchOpenedIdeForWorkspace,
-  openAllDiffInIde,
-  openDiffInIde,
-  recommendIdeForWorkspace,
-} from './ide-manager.mjs';
+import { openAllDiffInIde, openDiffInIde } from './ide-diff-launcher.mjs';
+import { detectIdes, invalidateIdeCache, isExecutable, jumpToIde, recommendIdeForWorkspace } from './ide-manager.mjs';
+import { detectOpenWorkspacesByIde, matchOpenedIdeForWorkspace } from './ide-workspace-detector.mjs';
 import { analyzeSymbolImpact, invalidateImpactCache } from './impact-analyzer.mjs';
 import { canonicalizePath } from './path-safety.mjs';
 import { loadAgentEditsState, loadPrefs, rememberWorkspaceIde, savePrefs } from './prefs-store.mjs';
