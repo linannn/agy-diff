@@ -1,20 +1,40 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifySymbolHitsInFile, extractAstSymbols } from '../src/server/ast-parser.mjs';
 import { analyzeWorkspaceDiff, getSingleFileDiff, parseUnifiedDiff } from '../src/server/diff-engine.mjs';
 import { highlightHunks } from '../src/server/highlighter.mjs';
 import { annotateHunksWithSymbols } from '../src/server/hunk-annotator.mjs';
-import { buildUrl, buildWindowsCmdInvocation, jumpToIde, openDiffInIde, recommendIdeForWorkspace, tokenizeCommand } from '../src/server/ide-manager.mjs';
+import {
+  buildUrl,
+  buildWindowsCmdInvocation,
+  cleanIdeProcessError,
+  jumpToIde,
+  matchOpenedIdeForWorkspace,
+  openDiffInIde,
+  parseJetBrainsRecentProjectsXml,
+  parseVsCodeStorageJson,
+  recommendIdeForWorkspace,
+  tokenizeCommand,
+} from '../src/server/ide-manager.mjs';
 import { analyzeSymbolImpact, invalidateImpactCache } from '../src/server/impact-analyzer.mjs';
 import { canonicalizePath, resolvePathInsideRoot } from '../src/server/path-safety.mjs';
 import { loadAgentEditsState, loadPrefs, rememberWorkspaceIde, savePrefs } from '../src/server/prefs-store.mjs';
-import { getRewindInfo, loadRewindIndex, rewindChanges, undoRewind } from '../src/server/rewind-engine.mjs';
+import {
+  getRewindInfo,
+  invalidateRewindCaches,
+  loadRewindIndex,
+  resolveAllScopedFilesBeforeAfter,
+  resolveScopedFileBeforeAfter,
+  rewindChanges,
+  undoRewind,
+} from '../src/server/rewind-engine.mjs';
 import { getStorageStats, runStorageCleanup } from '../src/server/storage-manager.mjs';
 import {
+  OTHER_PROJECT_GROUP_ID,
   discoverSessionTargets,
   invalidateWorktreeDiscoveryCache,
   isDirectMemberOfRoot,
@@ -1220,6 +1240,1151 @@ export const handlers = {
     process.env.PLUGIN_DATA = prevPluginData;
   }
   console.log('   ✓ Pure rolling storage cap (FIFO eviction & under-cap survival), Hook GC & 1-click manual cleanup passed');
+
+  console.log('13. Testing agy-fast compatibility (Eager/Lazy apply_edits, cross-repo/non-Git snapshots, bestEffort/verify/no-op/dryRun, parallel receipts & rewind)...');
+  {
+    const afHostRepo = join(tempRoot, 'af-host-repo');
+    const afExtRepo = join(tempRoot, 'af-ext-repo');
+    const afPlainDir = join(tempRoot, 'af-plain-dir');
+    initGitRepo(afHostRepo);
+    initGitRepo(afExtRepo);
+    mkdirSync(join(afHostRepo, 'src'), { recursive: true });
+    mkdirSync(join(afExtRepo, 'src'), { recursive: true });
+    mkdirSync(afPlainDir, { recursive: true });
+
+    const hostRelFile = join(afHostRepo, 'src', 'host.ts');
+    const extExisting = join(afExtRepo, 'src', 'service.ts');
+    const extNew = join(afExtRepo, 'src', 'created.ts');
+    const extNoop = join(afExtRepo, 'src', 'noop.ts');
+    const extFailed = join(afExtRepo, 'src', 'failed.ts');
+    const extVerify = join(afExtRepo, 'src', 'verify-edit.ts');
+    const extReplaceAll = join(afExtRepo, 'src', 'replace-all.ts');
+    const plainFile = join(afPlainDir, 'notes.ts');
+    const outsideEscape = join(tempRoot, 'should-not-snapshot.ts');
+
+    writeFileSync(hostRelFile, 'export const hostVal = 1;\n', 'utf-8');
+    writeFileSync(extExisting, 'export function greet() {\n  return "old";\n}\n', 'utf-8');
+    writeFileSync(extNoop, 'export const SAME = 1;\n', 'utf-8');
+    writeFileSync(extFailed, 'export const FAIL_ME = 1;\n', 'utf-8');
+    writeFileSync(extVerify, 'export const VERIFY = 1;\n', 'utf-8');
+    writeFileSync(extReplaceAll, 'export const a = "foo";\nexport const b = "foo";\n', 'utf-8');
+    writeFileSync(plainFile, 'export const plain = "v1";\n', 'utf-8');
+    writeFileSync(outsideEscape, 'export const secret = true;\n', 'utf-8');
+
+    execFileSync('git', ['add', '.'], { cwd: afHostRepo });
+    execFileSync('git', ['commit', '-m', 'init host'], { cwd: afHostRepo, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: afExtRepo });
+    execFileSync('git', ['commit', '-m', 'init ext'], { cwd: afExtRepo, stdio: 'ignore' });
+
+    const afConvId = 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb';
+    const afLogsDir = join(tempAppData, 'brain', afConvId, '.system_generated', 'logs');
+    mkdirSync(afLogsDir, { recursive: true });
+
+    const runHookJson = (event, payloadObj, dataDirOverride = tempDataDir) => execFileSync(
+      process.execPath,
+      [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs'), '--event', event],
+      {
+        cwd: tempRoot,
+        env: { ...process.env, PLUGIN_DATA: dataDirOverride },
+        input: JSON.stringify(payloadObj),
+        encoding: 'utf-8',
+      },
+    );
+
+    const beforeCkpts = loadRewindIndex().entries.length;
+
+    // 13a. Unrelated call_mcp_tool & dryRun apply_edits MUST early-exit with zero snapshots / zero agent-edits
+    const unrelatedOut = runHookJson('PreToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      toolCall: { id: 'mcp-other', name: 'call_mcp_tool', args: { ServerName: 'other_srv', ToolName: 'apply_edits', Arguments: { edits: [{ path: extExisting, create: 'x' }] } } },
+    });
+    assert.deepEqual(JSON.parse(unrelatedOut.trim()), { decision: 'allow' });
+    runHookJson('PreToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      toolCall: { id: 'ae-dry', name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: afExtRepo, dryRun: true, edits: [{ path: 'src/service.ts', hunks: [{ target: 'old', replacement: 'dry' }] }] } },
+    });
+    runHookJson('PostToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      toolCall: { id: 'ae-dry', name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: afExtRepo, dryRun: 'true', edits: [{ path: 'src/service.ts', hunks: [{ target: 'old', replacement: 'dry' }] }] } },
+    });
+    assert.equal(loadRewindIndex().entries.length, beforeCkpts, 'Unrelated call_mcp_tool and dryRun must not capture snapshots');
+    assert.equal(Boolean(loadAgentEditsState()?.editsByConversation?.[afConvId]?.length), false, 'dryRun must not write agent-edits');
+
+    // 13b. Eager apply_edits targeting external repo with cross-repo args.cwd + relative escape & .git guards
+    const tAfTurn1 = new Date().toISOString();
+    const eagerArgs = {
+      cwd: afExtRepo,
+      bestEffort: true,
+      edits: [
+        { path: 'src/service.ts', hunks: [{ target: 'return "old";', replacement: 'return "new";' }] },
+        { path: 'src/created.ts', create: 'export const createdByAgyFast = true;\n' },
+        { path: 'src/noop.ts', hunks: [{ target: 'SAME = 1', replacement: 'SAME = 1' }] },
+        { path: 'src/failed.ts', hunks: [{ target: 'NOT_PRESENT', replacement: 'X' }] },
+        { path: '.git/config', hunks: [{ target: 'a', replacement: 'b' }] },
+        { path: '../should-not-snapshot.ts', hunks: [{ target: 'true', replacement: 'false' }] },
+      ],
+    };
+    const preEagerOut = runHookJson('PreToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      stepIdx: 10,
+      toolCall: { id: 'ae-eager-1', name: 'mcp_agy-fast_fast_apply_edits', args: eagerArgs },
+    });
+    assert.deepEqual(JSON.parse(preEagerOut.trim()), { decision: 'allow' });
+
+    // Simulate bestEffort partial disk mutation: service.ts updated, created.ts created, noop.ts & failed.ts untouched
+    writeFileSync(extExisting, 'export function greet() {\n  return "new";\n}\n', 'utf-8');
+    writeFileSync(extNew, 'export const createdByAgyFast = true;\n', 'utf-8');
+
+    const postEagerOut = runHookJson('PostToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      stepIdx: 10,
+      error: 'Partial edit applied (2/4 file(s) written, 1 unchanged; 1 file(s) failed)',
+      toolCall: { id: 'ae-eager-1', name: 'mcp_agy-fast_fast_apply_edits', args: eagerArgs },
+    });
+    assert.equal(postEagerOut.trim(), '{}');
+
+    const afIndex = loadRewindIndex().entries.filter((e) => e.conversationId === afConvId);
+    const snapPaths = new Set(afIndex.map((e) => e.canonAbs));
+    assert.equal(snapPaths.has(canonicalizePath(extExisting)), true, 'Cross-repo args.cwd existing file must be snapshotted');
+    assert.equal(snapPaths.has(canonicalizePath(extNew)), true, 'Cross-repo args.cwd new file must be snapshotted (existed=false)');
+    assert.equal(snapPaths.has(canonicalizePath(outsideEscape)), false, 'Relative ../ escape from args.cwd must NOT be snapshotted');
+    assert.equal(afIndex.some((e) => e.canonAbs.includes('.git')), false, '.git internal path must NOT be snapshotted');
+
+    const afHookState1 = loadAgentEditsState();
+    const recorded1 = new Set((afHookState1?.editsByConversation?.[afConvId] || []).map((p) => canonicalizePath(p)));
+    assert.equal(recorded1.has(canonicalizePath(extExisting)), true, 'bestEffort written file must be recorded in agent-edits');
+    assert.equal(recorded1.has(canonicalizePath(extNew)), true, 'bestEffort created file must be recorded in agent-edits');
+    assert.equal(recorded1.has(canonicalizePath(extNoop)), false, 'unchanged no-op file must NOT be recorded in agent-edits');
+    assert.equal(recorded1.has(canonicalizePath(extFailed)), false, 'bestEffort failed file must NOT be recorded in agent-edits');
+    assert.equal(canonicalizePath(afHookState1?.conversationWorkspaces?.[afConvId]), canonicalizePath(afHostRepo), 'Cross-repo apply_edits must NOT overwrite conversation anchor workspace');
+
+    // 13c. Lazy call_mcp_tool targeting a non-Git plain folder with JSON-string Arguments & JSON-string edits + oldText/newText aliases
+    const lazyArgs = {
+      ServerName: 'agy-fast_fast',
+      ToolName: 'apply_edits',
+      Arguments: JSON.stringify({
+        cwd: afPlainDir,
+        edits: JSON.stringify([{ path: 'notes.ts', hunks: [{ oldText: 'v1', newText: 'v2' }] }]),
+      }),
+    };
+    runHookJson('PreToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      stepIdx: 11,
+      toolCall: { id: 'ae-lazy-1', name: 'call_mcp_tool', args: lazyArgs },
+    });
+    writeFileSync(plainFile, 'export const plain = "v2";\n', 'utf-8');
+    runHookJson('PostToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      stepIdx: 11,
+      toolCall: { id: 'ae-lazy-1', name: 'call_mcp_tool', args: lazyArgs },
+    });
+    assert.equal(
+      (loadAgentEditsState()?.editsByConversation?.[afConvId] || []).map((p) => canonicalizePath(p)).includes(canonicalizePath(plainFile)),
+      true,
+      'Lazy call_mcp_tool edit in non-Git directory must be recorded',
+    );
+    assert.equal(
+      loadRewindIndex().entries.some((e) => e.conversationId === afConvId && e.canonAbs === canonicalizePath(plainFile)),
+      true,
+      'Non-Git directory edit via apply_edits must be snapshotted',
+    );
+
+    // 13d. Standalone PostToolUse fallback (no Pre snapshot) with omitted Applied list in Partial edit applied
+    const omittedOkFile = join(afExtRepo, 'src', 'omitted-ok.ts');
+    const omittedFailFile = join(afExtRepo, 'src', 'omitted-fail.ts');
+    runHookJson('PostToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      error: 'Partial edit applied (1/2 file(s) written; 1 file(s) failed — do NOT re-send applied files):\n\nFailed:\n- src/omitted-fail.ts hunk #1: target not found\n\nApplied: 1 file(s) written (list omitted to preserve failure diagnostics).',
+      toolCall: {
+        id: 'ae-omitted-standalone',
+        name: 'mcp_agy-fast_fast_apply_edits',
+        args: {
+          cwd: afExtRepo,
+          bestEffort: true,
+          edits: [
+            { path: 'src/omitted-ok.ts', create: 'export const ok = 1;\n' },
+            { path: 'src/omitted-fail.ts', hunks: [{ target: 'x', replacement: 'y' }] },
+          ],
+        },
+      },
+    });
+    const recorded2 = new Set((loadAgentEditsState()?.editsByConversation?.[afConvId] || []).map((p) => canonicalizePath(p)));
+    assert.equal(recorded2.has(canonicalizePath(omittedOkFile)), true, 'Standalone partial error with omitted Applied list must record non-failed file');
+    assert.equal(recorded2.has(canonicalizePath(omittedFailFile)), false, 'Standalone partial error must exclude failed file');
+
+    // 13e. Transcript parsing: realistic timestamp envelopes, no callId, parallel ERROR from manage_task,
+    // Partial edit applied, Verify FAIL (still written), unchanged no-op, dryRun, Atomic edit aborted, omitted cwd fallback, and replaceAll Turn 2
+    writeFileSync(extVerify, 'export const VERIFY = 2;\n', 'utf-8');
+    writeFileSync(hostRelFile, 'export const hostVal = 2;\n', 'utf-8');
+    writeFileSync(extReplaceAll, 'export const a = "bar";\nexport const b = "bar";\n', 'utf-8');
+
+    const tAfTurn2 = new Date(Date.now() + 80).toISOString();
+    writeFileSync(
+      join(afLogsDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: tAfTurn1, content: '<USER_REQUEST>Apply agy-fast edits across repos</USER_REQUEST>' }),
+        // Parallel mixed call WITHOUT callId: manage_task ERROR + apply_edits Partial edit applied + dryRun
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tAfTurn1,
+          tool_calls: [
+            { name: 'manage_task', args: { Action: 'kill', TaskId: 't1' } },
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: afExtRepo, dryRun: true, edits: [{ path: 'src/failed.ts', hunks: [{ target: '1', replacement: '9' }] }] } },
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              args: {
+                cwd: afExtRepo,
+                bestEffort: true,
+                edits: [
+                  { path: 'src/service.ts', hunks: [{ target: 'return "old";', replacement: 'return "new";' }] },
+                  { path: 'src/created.ts', create: 'export const createdByAgyFast = true;\n' },
+                  { path: 'src/noop.ts', hunks: [{ target: 'SAME = 1', replacement: 'SAME = 1' }] },
+                  { path: 'src/failed.ts', hunks: [{ target: 'NOT_PRESENT', replacement: 'X' }] },
+                ],
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'ERROR',
+          content: 'Created At: 2026-12-01T10:00:00+08:00\nCompleted At: 2026-12-01T10:00:01+08:00\nEncountered error in step execution: cannot kill task "t1"',
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-01T10:00:00+08:00\nCompleted At: 2026-12-01T10:00:01+08:00\nDry run validated 1 file(s) (0 files modified):\n- src/failed.ts: updated (1 match), lines +0',
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'ERROR',
+          content: [
+            'Created At: 2026-12-01T10:00:00+08:00',
+            'Completed At: 2026-12-01T10:00:02+08:00',
+            'Created At: 2026-12-01T10:00:00+08:00',
+            'Completed At: 2026-12-01T10:00:02+08:00',
+            'Encountered error in step execution: Partial edit applied (2/4 file(s) written, 1 unchanged; 1 file(s) failed — do NOT re-send applied files):',
+            '',
+            'Failed (retry all intended edits for these failed files; skip applied files):',
+            '- src/failed.ts hunk #1: target text not found',
+            '',
+            'Applied:',
+            '- src/service.ts: updated (1 match), lines +0',
+            '- src/created.ts: created, lines +1',
+            '- src/noop.ts: unchanged (no-op: replacement identical to target)',
+          ].join('\n'),
+        }),
+        // Verify FAIL (status: DONE, files ARE written) + Atomic edit aborted (0 files modified)
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tAfTurn1,
+          tool_calls: [
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              args: {
+                cwd: afExtRepo,
+                verify: 'npm test',
+                edits: [{ path: 'src/verify-edit.ts', hunks: [{ target: 'VERIFY = 1', replacement: 'VERIFY = 2' }] }],
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-01T10:00:03+08:00\nCompleted At: 2026-12-01T10:00:04+08:00\nApplied edits to 1 file(s): [VERIFY FAIL (exit 1) — fix before proceeding]\n- src/verify-edit.ts: updated (1 match), lines +0\n\nVerify [FAIL (exit 1) in 50ms] `npm test`:\nAssertionError',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tAfTurn1,
+          tool_calls: [
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              args: {
+                cwd: afExtRepo,
+                edits: [{ path: 'src/failed.ts', hunks: [{ target: 'MISSING', replacement: 'NOPE' }] }],
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'ERROR',
+          content: 'Created At: 2026-12-01T10:00:05+08:00\nCompleted At: 2026-12-01T10:00:06+08:00\nEncountered error in step execution: Atomic edit aborted (0 files modified):\nRetry the full corrected batch.\n- src/failed.ts hunk #1: target text not found',
+        }),
+        // Lazy call_mcp_tool on non-Git folder + omitted cwd relative edit in host repo
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tAfTurn1,
+          tool_calls: [
+            { name: 'call_mcp_tool', args: lazyArgs },
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              args: { edits: [{ path: 'src/host.ts', hunks: [{ target: 'hostVal = 1', replacement: 'hostVal = 2' }] }] },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-01T10:00:07+08:00\nCompleted At: 2026-12-01T10:00:08+08:00\nApplied edits to 1 file(s):\n- notes.ts: updated (1 match), lines +0',
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-01T10:00:08+08:00\nCompleted At: 2026-12-01T10:00:09+08:00\nApplied edits to 1 file(s):\n- src/host.ts: updated (1 match), lines +0',
+        }),
+        // Turn 2: no PreToolUse snapshot, replaceAll: true MUST refuse reverse-patch safely!
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: tAfTurn2, content: '<USER_REQUEST>Global replaceAll without snapshot</USER_REQUEST>' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tAfTurn2,
+          tool_calls: [
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              args: {
+                cwd: afExtRepo,
+                edits: [{ path: 'src/replace-all.ts', hunks: [{ target: '"foo"', replacement: '"bar"', replaceAll: true }] }],
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Created At: 2026-12-01T10:01:00+08:00\nCompleted At: 2026-12-01T10:01:01+08:00\nApplied edits to 1 file(s):\n- src/replace-all.ts: updated (2 matches), lines +0',
+        }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    const afEdited = getConversationEditedPaths(afConvId, { fallbackCwd: afHostRepo });
+    assert.equal(afEdited.paths.has(canonicalizePath(extExisting)), true, 'Transcript must include bestEffort written file');
+    assert.equal(afEdited.paths.has(canonicalizePath(extNew)), true, 'Transcript must include bestEffort created file');
+    assert.equal(afEdited.paths.has(canonicalizePath(extVerify)), true, 'Transcript must include verify-failed written file');
+    assert.equal(afEdited.paths.has(canonicalizePath(plainFile)), true, 'Transcript must include lazy call_mcp_tool non-Git file');
+    assert.equal(afEdited.paths.has(canonicalizePath(hostRelFile)), true, 'Transcript must resolve omitted-cwd relative path via fallbackCwd');
+    assert.equal(afEdited.paths.has(canonicalizePath(extNoop)), false, 'Transcript must exclude unchanged (no-op) file');
+    assert.equal(afEdited.paths.has(canonicalizePath(extFailed)), false, 'Transcript must exclude bestEffort/aborted/dryRun failed file');
+
+    // Turn view & AST cards for external repo (and host repo for omitted-cwd relative edit)
+    const afTurnView = await buildTurnView(afConvId, afExtRepo, 1);
+    assert.equal(afTurnView.hasTurns, true);
+    const turnPaths = new Set(afTurnView.files.map((f) => f.path));
+    assert.deepEqual([...turnPaths].sort(), ['src/created.ts', 'src/service.ts', 'src/verify-edit.ts']);
+    const hostTurnView = await buildTurnView(afConvId, afHostRepo, 1);
+    assert.deepEqual(hostTurnView.files.map((f) => f.path), ['src/host.ts'], 'Omitted-cwd relative edit must resolve to host anchor repo only');
+    const svcCard = afTurnView.files.find((f) => f.path === 'src/service.ts');
+    assert.ok(svcCard && svcCard.added >= 1 && svcCard.removed >= 1 && svcCard.methods.some((m) => m.name === 'greet'), 'Turn card must compute hunks & AST methods for apply_edits');
+
+    // Multi-project auto-follow discovers afExtRepo from agy-fast edits
+    const afDisc = await discoverSessionTargets({
+      anchorWorkspace: afHostRepo,
+      orderedSessionPaths: afEdited.orderedPaths,
+      skipCache: true,
+    });
+    assert.equal(afDisc.selectedRoot, canonicalizePath(afExtRepo), 'Session auto-follow must discover and select external repo edited via agy-fast');
+
+    // Rewind Turn 1 on non-Git folder using PreToolUse snapshot (no callId in transcript -> timestamp window match!)
+    const plainRwInfo = getRewindInfo(afConvId, afPlainDir);
+    assert.equal(plainRwInfo.turnSnapshots[1]?.hasExactSnapshot, true, 'Non-Git folder must match PreToolUse snapshot for apply_edits');
+    const plainRewind = await rewindChanges({ workspace: afPlainDir, scope: 'turn', conversationId: afConvId, turnNumber: 1 });
+    assert.equal(plainRewind.ok, true, `Non-Git apply_edits rewind failed: ${plainRewind.error}`);
+    assert.ok(readFileSync(plainFile, 'utf-8').includes('"v1"'), 'Non-Git file must be restored to pre-edit snapshot');
+
+    // Rewind Turn 1 on external repo: restores service.ts & removes created.ts via PreToolUse snapshots
+    const extRewind = await rewindChanges({ workspace: afExtRepo, scope: 'turn', conversationId: afConvId, turnNumber: 1, relPath: 'src/service.ts' });
+    assert.equal(extRewind.ok, true, `Cross-repo apply_edits rewind failed: ${extRewind.error}`);
+    assert.ok(readFileSync(extExisting, 'utf-8').includes('"old"'), 'Cross-repo service.ts must restore to "old"');
+    const extNewRewind = await rewindChanges({ workspace: afExtRepo, scope: 'turn', conversationId: afConvId, turnNumber: 1, relPath: 'src/created.ts' });
+    assert.equal(extNewRewind.ok, true);
+    assert.equal(existsSync(extNew), false, 'Created file via apply_edits must be deleted on turn rewind');
+
+    // Turn 2 replaceAll: true without PreToolUse snapshot MUST safely refuse reverse-patch,
+    // AND Turn View must reflect BOTH matched lines instead of only 1!
+    const repAllTurnView = await buildTurnView(afConvId, afExtRepo, 2);
+    const repAllCard = repAllTurnView.files.find((f) => f.path === 'src/replace-all.ts');
+    assert.ok(repAllCard && repAllCard.added === 2 && repAllCard.removed === 2, `replaceAll card must count all 2 occurrences (got +${repAllCard?.added}/-${repAllCard?.removed})`);
+    const repAllRewind = await rewindChanges({ workspace: afExtRepo, scope: 'turn', conversationId: afConvId, turnNumber: 2 });
+    assert.equal(repAllRewind.ok, false, 'replaceAll without snapshot must refuse reverse-patch');
+    assert.ok(/replaceAll/.test(repAllRewind.error || ''), `Expected replaceAll refusal reason, got: ${repAllRewind.error}`);
+    assert.equal(readFileSync(extReplaceAll, 'utf-8'), 'export const a = "bar";\nexport const b = "bar";\n', 'replaceAll file must stay untouched when reverse-patch is refused');
+
+    // 13f. Security: leaf symlinks (abs & rel) + parent-symlink escape MUST be rejected in apply_edits snapshots & PostToolUse!
+    const secretOutsideDir = join(tempRoot, 'af-secret-outside');
+    mkdirSync(secretOutsideDir, { recursive: true });
+    const secretOutsideFile = join(secretOutsideDir, 'secret.txt');
+    writeFileSync(secretOutsideFile, 'TOP_SECRET_CONTENT\n', 'utf-8');
+    const relLeafLink = join(afExtRepo, 'src', 'leaf-link.ts');
+    const parentSymDir = join(afExtRepo, 'symdir');
+    let symOk = false;
+    try {
+      symlinkSync(secretOutsideFile, relLeafLink, 'file');
+      symlinkSync(secretOutsideDir, parentSymDir, 'dir');
+      symOk = true;
+    } catch (err) {
+      if (process.platform !== 'win32') throw err;
+    }
+    if (symOk) {
+      const preSymCount = loadRewindIndex().entries.length;
+      const symEditsArgs = {
+        cwd: afExtRepo,
+        edits: [
+          { path: 'src/leaf-link.ts', hunks: [{ target: 'TOP', replacement: 'X' }] },
+          { path: relLeafLink, hunks: [{ target: 'TOP', replacement: 'X' }] },
+          { path: join(parentSymDir, 'secret.txt'), hunks: [{ target: 'TOP', replacement: 'X' }] },
+        ],
+      };
+      runHookJson('PreToolUse', {
+        conversationId: afConvId,
+        workspacePaths: [afHostRepo],
+        stepIdx: 20,
+        toolCall: { id: 'ae-sym-1', name: 'mcp_agy-fast_fast_apply_edits', args: symEditsArgs },
+      });
+      assert.equal(loadRewindIndex().entries.length, preSymCount, 'Leaf symlinks and parent-symlink escapes MUST NOT be snapshotted');
+      runHookJson('PostToolUse', {
+        conversationId: afConvId,
+        workspacePaths: [afHostRepo],
+        stepIdx: 20,
+        toolCall: { id: 'ae-sym-1', name: 'mcp_agy-fast_fast_apply_edits', args: symEditsArgs },
+      });
+      const recAfterSym = new Set((loadAgentEditsState()?.editsByConversation?.[afConvId] || []).map((p) => canonicalizePath(p)));
+      assert.equal(recAfterSym.has(canonicalizePath(secretOutsideFile)), false, 'Symlink target outside workspace must NOT be recorded in agent-edits');
+    }
+
+    // 13g. >2MB file skips PreToolUse snapshot safely, while PostToolUse still records the edit!
+    const hugeFile = join(afExtRepo, 'src', 'huge.txt');
+    writeFileSync(hugeFile, 'a'.repeat(2 * 1024 * 1024 + 128), 'utf-8');
+    const preHugeCount = loadRewindIndex().entries.length;
+    const hugeArgs = { cwd: afExtRepo, edits: [{ path: 'src/huge.txt', hunks: [{ target: 'aaaa', replacement: 'bbbb' }] }] };
+    runHookJson('PreToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      stepIdx: 21,
+      toolCall: { id: 'ae-huge-1', name: 'mcp_agy-fast_fast_apply_edits', args: hugeArgs },
+    });
+    assert.equal(loadRewindIndex().entries.length, preHugeCount, '>2MB file must skip PreToolUse snapshot');
+    runHookJson('PostToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      stepIdx: 21,
+      toolCall: { id: 'ae-huge-1', name: 'mcp_agy-fast_fast_apply_edits', args: hugeArgs },
+    });
+    assert.equal(
+      (loadAgentEditsState()?.editsByConversation?.[afConvId] || []).map((p) => canonicalizePath(p)).includes(canonicalizePath(hugeFile)),
+      true,
+      '>2MB file must still be recorded by PostToolUse fallback',
+    );
+
+    // 13h. Hook default cwd priority matches agy-fast (workspacePaths[0] > payload.cwd) & ~ home expansion works!
+    const homeDir = homedir();
+    const homeRelTarget = join(afHostRepo, 'src', 'ws-priority.ts');
+    writeFileSync(homeRelTarget, 'export const p = 1;\n', 'utf-8');
+    runHookJson('PreToolUse', {
+      conversationId: afConvId,
+      workspacePaths: [afHostRepo],
+      cwd: afExtRepo, // differs from workspacePaths[0]!
+      stepIdx: 22,
+      toolCall: { id: 'ae-ws-prio', name: 'mcp_agy-fast_fast_apply_edits', args: { edits: [{ path: 'src/ws-priority.ts', hunks: [{ target: '1', replacement: '2' }] }] } },
+    });
+    assert.equal(
+      loadRewindIndex().entries.some((e) => e.toolCallId === 'ae-ws-prio' && e.canonAbs === canonicalizePath(homeRelTarget)),
+      true,
+      'Hook omitted-cwd resolution must prefer workspacePaths[0] over payload.cwd (matching agy-fast)',
+    );
+    if (afExtRepo.startsWith(homeDir)) {
+      const tildeCwd = `~/${afExtRepo.slice(homeDir.length + 1)}`;
+      runHookJson('PreToolUse', {
+        conversationId: afConvId,
+        workspacePaths: [afHostRepo],
+        stepIdx: 23,
+        toolCall: { id: 'ae-tilde', name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: tildeCwd, edits: [{ path: 'src/service.ts', hunks: [{ target: 'old', replacement: 'tilde' }] }] } },
+      });
+      assert.equal(
+        loadRewindIndex().entries.some((e) => e.toolCallId === 'ae-tilde' && e.canonAbs === canonicalizePath(extExisting)),
+        true,
+        'Hook must expand ~/ in args.cwd matching agy-fast',
+      );
+    }
+
+    // 13i. Adversarial transcript edge cases:
+    // - Parallel no-callId batches with same basename (src/index.ts vs test/index.ts): exact path MUST win over basename
+    // - Parallel aborting dryRun + succeeding real batch without callId: dryRun abort MUST NOT cancel real batch
+    // - `Error: 'cwd' is required` rejection: MUST mark failed and stay out of Turn View / Rewind
+    // - `Write failed (rollback incomplete)` and truncated `Failed:` in Partial edit applied: MUST NOT allow rewind on uncertain files
+    // - Omitted cwd with NO recorded conversationWorkspaces across 2 worktrees having same file: MUST refuse guessed reverse-patch!
+    const edgeConvId = 'cccccccc-1111-2222-3333-dddddddddddd';
+    const edgeLogsDir = join(tempAppData, 'brain', edgeConvId, '.system_generated', 'logs');
+    mkdirSync(edgeLogsDir, { recursive: true });
+    const edgeRepoA = join(tempRoot, 'af-edge-a');
+    const edgeRepoB = join(tempRoot, 'af-edge-b');
+    initGitRepo(edgeRepoA);
+    initGitRepo(edgeRepoB);
+    mkdirSync(join(edgeRepoA, 'src'), { recursive: true });
+    mkdirSync(join(edgeRepoA, 'test'), { recursive: true });
+    writeFileSync(join(edgeRepoA, 'src', 'index.ts'), 'export const a = 1;\n', 'utf-8');
+    writeFileSync(join(edgeRepoA, 'test', 'index.ts'), 'export const t = 1;\n', 'utf-8');
+    writeFileSync(join(edgeRepoA, 'src', 'real-ok.ts'), 'export const ok = 2;\n', 'utf-8');
+    writeFileSync(join(edgeRepoA, 'src', 'cwd-err.ts'), 'export const c = 1;\n', 'utf-8');
+    writeFileSync(join(edgeRepoA, 'src', 'uncertain.ts'), 'export const u = 2;\n', 'utf-8');
+    writeFileSync(join(edgeRepoA, 'src', 'shared-rel.ts'), 'export const s = 2;\n', 'utf-8');
+    mkdirSync(join(edgeRepoB, 'src'), { recursive: true });
+    writeFileSync(join(edgeRepoB, 'src', 'shared-rel.ts'), 'export const s = 2;\n', 'utf-8');
+
+    const tEdge1 = new Date().toISOString();
+    const tEdge2 = new Date(Date.now() + 30).toISOString();
+    const tEdge3 = new Date(Date.now() + 60).toISOString();
+    writeFileSync(
+      join(edgeLogsDir, 'transcript_full.jsonl'),
+      [
+        // Turn 1: exact-path vs basename + aborting dryRun vs real batch + Error: 'cwd' is required
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: tEdge1, content: '<USER_REQUEST>Edge batch matching</USER_REQUEST>' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tEdge1,
+          tool_calls: [
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: edgeRepoA, edits: [{ path: 'src/index.ts', create: 'x' }] } },
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: edgeRepoA, edits: [{ path: 'test/index.ts', create: 'x' }] } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', status: 'ERROR', content: 'Encountered error in step execution: Atomic edit aborted (0 files modified):\n- test/index.ts: file already exists' }),
+        JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'Applied edits to 1 file(s):\n- src/index.ts: created, lines +1' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tEdge1,
+          tool_calls: [
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: edgeRepoA, dryRun: true, edits: [{ path: 'src/cwd-err.ts', hunks: [{ target: 'NOPE', replacement: 'X' }] }] } },
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: edgeRepoA, edits: [{ path: 'src/real-ok.ts', hunks: [{ target: 'ok = 1', replacement: 'ok = 2' }] }] } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', status: 'ERROR', content: 'Encountered error in step execution: Atomic edit aborted (0 files modified):\n- src/cwd-err.ts hunk #1: target not found' }),
+        JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'Applied edits to 1 file(s):\n- src/real-ok.ts: updated (1 match), lines +0' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tEdge1,
+          tool_calls: [
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { edits: [{ path: 'src/cwd-err.ts', hunks: [{ target: 'c = 1', replacement: 'c = 2' }] }] } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', status: 'ERROR', content: "Encountered error in step execution: Error: 'cwd' is required when MCP roots are unavailable." }),
+        // Turn 2: Write failed (rollback incomplete) + Partial with truncated Failed & omitted Applied -> uncertain, MUST NOT rewind!
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: tEdge2, content: '<USER_REQUEST>Uncertain rollback</USER_REQUEST>' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tEdge2,
+          tool_calls: [
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { cwd: edgeRepoA, edits: [{ path: 'src/uncertain.ts', hunks: [{ target: 'u = 1', replacement: 'u = 2' }] }] } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', status: 'ERROR', content: 'Encountered error in step execution: Write failed (rollback incomplete; inspect affected files before retrying): EIO' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tEdge2,
+          tool_calls: [
+            {
+              name: 'mcp_agy-fast_fast_apply_edits',
+              args: {
+                cwd: edgeRepoA,
+                bestEffort: true,
+                edits: [
+                  { path: 'src/real-ok.ts', hunks: [{ target: 'ok = 1', replacement: 'ok = 2' }] },
+                  { path: 'src/cwd-err.ts', hunks: [{ target: 'c = 1', replacement: 'c = 2' }] },
+                ],
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'ERROR',
+          content: 'Encountered error in step execution: Partial edit applied (1/2 file(s) written; 1 file(s) failed — do NOT re-send applied files):\n\nFailed:\n... (+1 more error(s) omitted)\n\nApplied: 1 file(s) written (list omitted to preserve failure diagnostics).',
+        }),
+        // Turn 3: Omitted cwd with NO saved conversationWorkspaces -> guessed cwd MUST refuse reverse-patch on sibling repo B!
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: tEdge3, content: '<USER_REQUEST>Guessed cwd edit</USER_REQUEST>' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: tEdge3,
+          tool_calls: [
+            { name: 'mcp_agy-fast_fast_apply_edits', args: { edits: [{ path: 'src/shared-rel.ts', hunks: [{ target: 's = 1', replacement: 's = 2' }] }] } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'Applied edits to 1 file(s):\n- src/shared-rel.ts: updated (1 match), lines +0' }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    const edgeTurn1 = await buildTurnView(edgeConvId, edgeRepoA, 1);
+    assert.deepEqual(
+      edgeTurn1.files.map((f) => f.path).sort(),
+      ['src/index.ts', 'src/real-ok.ts'],
+      'Exact path must win over shared basename, aborting dryRun must not kill sibling batch, and Error: cwd must be filtered out',
+    );
+    const edgeTurn2Rewind = await rewindChanges({ workspace: edgeRepoA, scope: 'turn', conversationId: edgeConvId, turnNumber: 2 });
+    assert.equal(edgeTurn2Rewind.ok, false, 'Uncertain rollback-incomplete and truncated-partial edits MUST NOT be rewound');
+    assert.equal(readFileSync(join(edgeRepoA, 'src', 'uncertain.ts'), 'utf-8'), 'export const u = 2;\n');
+    const edgeTurn3Rewind = await rewindChanges({ workspace: edgeRepoB, scope: 'turn', conversationId: edgeConvId, turnNumber: 3 });
+    assert.equal(edgeTurn3Rewind.ok, false, 'Omitted-cwd edit with no authoritative workspace and no snapshot MUST refuse reverse-patch on another worktree');
+    assert.equal(readFileSync(join(edgeRepoB, 'src', 'shared-rel.ts'), 'utf-8'), 'export const s = 2;\n');
+  }
+  console.log('   ✓ agy-fast Eager/Lazy, cross-repo/non-Git snapshots, symlink/security guards, bestEffort/verify/no-op/dryRun & rewind passed');
+
+  console.log('14. Testing automatic cleanup of deleted Antigravity sessions (storage-manager + SessionStart hook)...');
+  {
+    const prevPluginData14 = process.env.PLUGIN_DATA;
+    const prevAppData14 = process.env.ANTIGRAVITY_APP_DATA_DIR;
+    const cleanDataDir = join(tempRoot, 'del-session-data');
+    const cleanAppDir = join(tempRoot, 'del-session-app');
+    mkdirSync(join(cleanDataDir, 'rewind-blobs'), { recursive: true });
+    mkdirSync(join(cleanAppDir, 'conversations'), { recursive: true });
+    mkdirSync(join(cleanAppDir, 'brain'), { recursive: true });
+    process.env.PLUGIN_DATA = cleanDataDir;
+    process.env.ANTIGRAVITY_APP_DATA_DIR = cleanAppDir;
+
+    try {
+      const aliveId = '11111111-aaaa-bbbb-cccc-111111111111';
+      const deletedId = '22222222-aaaa-bbbb-cccc-222222222222';
+      const deletedId2 = '33333333-aaaa-bbbb-cccc-333333333333';
+      const brandNewId = '44444444-aaaa-bbbb-cccc-444444444444';
+      const brandNewWsOnlyId = '55555555-aaaa-bbbb-cccc-555555555555';
+      const activeOldId = '66666666-aaaa-bbbb-cccc-666666666666';
+      const nonUuidId = 'legacy-non-uuid-session';
+
+      // Alive session exists in conversations/*.db + brain/<id>/.system_generated
+      writeFileSync(join(cleanAppDir, 'conversations', `${aliveId}.db`), 'sqlite-stub', 'utf-8');
+      mkdirSync(join(cleanAppDir, 'brain', aliveId, '.system_generated', 'logs'), { recursive: true });
+      // Deleted session has NO .db and only a leftover `.user_uploaded` shell dir (real Antigravity deletion artifact!)
+      mkdirSync(join(cleanAppDir, 'brain', deletedId, '.user_uploaded'), { recursive: true });
+
+      const now = Date.now();
+      const tenMinAgo = now - 10 * 60 * 1000;
+      const tenMinAgoDate = new Date(tenMinAgo);
+      const fiveSecAgo = now - 5 * 1000;
+      const freshDate = new Date(fiveSecAgo);
+
+      const writeBlob = (hexChar, content, mtimeDate = tenMinAgoDate) => {
+        const hash = hexChar.repeat(64);
+        const p = join(cleanDataDir, 'rewind-blobs', hash);
+        writeFileSync(p, content, 'utf-8');
+        utimesSync(p, mtimeDate, mtimeDate);
+        return hash;
+      };
+      const sharedHash = writeBlob('1', 'shared-content', tenMinAgoDate);
+      const deletedOnlyHash = writeBlob('2', 'deleted-only-content', tenMinAgoDate);
+      const deletedFreshTouchedHash = writeBlob('5', 'concurrent-live-writer-touched', freshDate);
+      const deletedOnlyHash2 = writeBlob('3', 'deleted-only-content-2', tenMinAgoDate);
+      const brandNewHash = writeBlob('4', 'brand-new-content', freshDate);
+
+      writeFileSync(
+        join(cleanDataDir, 'agent-edits.json'),
+        JSON.stringify({
+          lastWorkspace: '/tmp/ws',
+          workspaces: ['/tmp/ws'],
+          conversationWorkspaces: {
+            [aliveId]: '/tmp/ws',
+            [deletedId]: '/tmp/ws',
+            [brandNewId]: '/tmp/ws',
+            [brandNewWsOnlyId]: '/tmp/ws',
+            [activeOldId]: '/tmp/ws',
+            [nonUuidId]: '/tmp/ws',
+          },
+          conversationUpdatedAt: {
+            [aliveId]: tenMinAgo,
+            [deletedId]: tenMinAgo,
+            [brandNewId]: fiveSecAgo,
+            [brandNewWsOnlyId]: fiveSecAgo, // brand-new session with NO recentEdits yet!
+            [activeOldId]: tenMinAgo,
+            [nonUuidId]: tenMinAgo,
+          },
+          editsByConversation: {
+            [aliveId]: ['/tmp/ws/alive.ts'],
+            [deletedId]: ['/tmp/ws/gone.ts'],
+            [brandNewId]: ['/tmp/ws/shared-path.ts'], // displaced from recentEdits by aliveId below!
+            [activeOldId]: ['/tmp/ws/active-old.ts'],
+            [nonUuidId]: ['/tmp/ws/non-uuid.ts'],
+          },
+          recentEdits: [
+            { path: '/tmp/ws/shared-path.ts', tool: 'edit_file', conversationId: aliveId, ts: now },
+            { path: '/tmp/ws/gone.ts', tool: 'mcp_agy-fast_fast_apply_edits', conversationId: deletedId, ts: tenMinAgo },
+          ],
+          updatedAt: now,
+        }),
+        'utf-8',
+      );
+      writeFileSync(
+        join(cleanDataDir, 'rewind-index.jsonl'),
+        [
+          JSON.stringify({ id: 'ckpt_alive', ts: tenMinAgo, conversationId: aliveId, absPath: '/tmp/ws/alive.ts', existed: true, blobHash: sharedHash, size: 14 }),
+          JSON.stringify({ id: 'ckpt_del_shared', ts: tenMinAgo, conversationId: deletedId, absPath: '/tmp/ws/gone-shared.ts', existed: true, blobHash: sharedHash, size: 14 }),
+          JSON.stringify({ id: 'ckpt_del_only', ts: tenMinAgo, conversationId: deletedId, absPath: '/tmp/ws/gone.ts', existed: true, blobHash: deletedOnlyHash, size: 20 }),
+          JSON.stringify({ id: 'ckpt_del_fresh_blob', ts: tenMinAgo, conversationId: deletedId, absPath: '/tmp/ws/gone-fresh.ts', existed: true, blobHash: deletedFreshTouchedHash, size: 30 }),
+          JSON.stringify({ id: 'ckpt_brand_new', ts: fiveSecAgo, conversationId: brandNewId, absPath: '/tmp/ws/new.ts', existed: true, blobHash: brandNewHash, size: 17 }),
+          JSON.stringify({ id: 'ckpt_active_old', ts: tenMinAgo, conversationId: activeOldId, absPath: '/tmp/ws/active-old.ts', existed: true, blobHash: sharedHash, size: 14 }),
+          JSON.stringify({ id: 'ckpt_non_uuid', ts: tenMinAgo, conversationId: nonUuidId, absPath: '/tmp/ws/non-uuid.ts', existed: true, blobHash: sharedHash, size: 14 }),
+        ].join('\n') + '\n',
+        'utf-8',
+      );
+      writeFileSync(
+        join(cleanDataDir, 'rewind-undo.json'),
+        JSON.stringify({
+          version: 1,
+          records: [
+            { undoId: 'u_alive', ts: tenMinAgo, conversationId: aliveId, workspace: '/tmp/ws', consumed: false, files: [{ blobHash: sharedHash }] },
+            { undoId: 'u_deleted', ts: tenMinAgo, conversationId: deletedId, workspace: '/tmp/ws', consumed: false, files: [{ blobHash: deletedOnlyHash }] },
+          ],
+        }),
+        'utf-8',
+      );
+
+      // 14a. Periodic auto cleanup (pruneDeletedSessions: false) must NOT scan/prune sessions;
+      const periodicRes = await runStorageCleanup({ mode: 'auto' });
+      assert.equal(periodicRes.ok, true);
+      assert.equal(periodicRes.prunedSessions, 0, 'Periodic auto cleanup must skip deleted-session scanning');
+      assert.equal(Boolean(loadAgentEditsState()?.editsByConversation?.[deletedId]), true, 'Periodic auto cleanup must leave session scan to startup/SessionStart');
+
+      // 14b. Fail-closed check on POSIX: unreadable conversations/ dir MUST NOT delete any session!
+      if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+        const convDirPath = join(cleanAppDir, 'conversations');
+        chmodSync(convDirPath, 0o000);
+        try {
+          const failClosedRes = await runStorageCleanup({ mode: 'auto', pruneDeletedSessions: true });
+          assert.equal(failClosedRes.prunedSessions, 0, 'Unreadable session store must fail closed and prune 0 sessions');
+          assert.equal(Boolean(loadAgentEditsState()?.editsByConversation?.[deletedId]), true);
+        } finally {
+          chmodSync(convDirPath, 0o755);
+        }
+      }
+
+      // 14c. Startup auto cleanup (pruneDeletedSessions: true) prunes deleted session while preserving:
+      // alive, brand-new (even with displaced recentEdits or workspace-only), activeConversationId, non-UUID, shared blob, AND freshly-touched concurrent blob!
+      const cleanRes = await runStorageCleanup({ mode: 'auto', pruneDeletedSessions: true, activeConversationId: activeOldId });
+      assert.equal(cleanRes.ok, true);
+      assert.equal(cleanRes.prunedSessions, 1, 'Startup cleanup must prune exactly 1 deleted session');
+
+      const stateAfter = loadAgentEditsState();
+      assert.equal(Boolean(stateAfter?.editsByConversation?.[deletedId]), false, 'Deleted session must be removed from editsByConversation');
+      assert.equal(Boolean(stateAfter?.conversationWorkspaces?.[deletedId]), false, 'Deleted session must be removed from conversationWorkspaces');
+      assert.equal(Boolean(stateAfter?.conversationUpdatedAt?.[deletedId]), false, 'Deleted session must be removed from conversationUpdatedAt');
+      assert.equal((stateAfter?.recentEdits || []).some((e) => e.conversationId === deletedId), false, 'Deleted session must be removed from recentEdits');
+      assert.equal(Boolean(stateAfter?.editsByConversation?.[aliveId]), true, 'Alive session must be preserved');
+      assert.equal(Boolean(stateAfter?.editsByConversation?.[brandNewId]), true, 'Brand-new session with displaced recentEdits must be preserved via conversationUpdatedAt');
+      assert.equal(Boolean(stateAfter?.conversationWorkspaces?.[brandNewWsOnlyId]), true, 'Brand-new workspace-only session inside grace period must be preserved');
+      assert.equal(Boolean(stateAfter?.editsByConversation?.[activeOldId]), true, 'activeConversationId must be preserved even past grace period');
+      assert.equal(Boolean(stateAfter?.editsByConversation?.[nonUuidId]), true, 'Non-UUID session records must never be pruned');
+
+      const idxAfter = loadRewindIndex().entries;
+      assert.equal(idxAfter.some((e) => e.conversationId === deletedId), false, 'Deleted session checkpoints must be removed');
+      assert.equal(idxAfter.some((e) => e.conversationId === aliveId), true, 'Alive session checkpoints must remain');
+      assert.equal(idxAfter.some((e) => e.conversationId === brandNewId), true, 'Brand-new session checkpoints must remain');
+      assert.equal(idxAfter.some((e) => e.conversationId === activeOldId), true, 'activeConversationId checkpoints must remain');
+      assert.equal(idxAfter.some((e) => e.conversationId === nonUuidId), true, 'Non-UUID checkpoints must remain');
+      assert.equal(existsSync(join(cleanDataDir, 'rewind-blobs', deletedOnlyHash)), false, 'Old deleted-session exclusive blob must be swept');
+      assert.equal(existsSync(join(cleanDataDir, 'rewind-blobs', deletedFreshTouchedHash)), true, 'Freshly touched blob (<2m grace) must NEVER be deleted even if referenced by a deleted session');
+      assert.equal(existsSync(join(cleanDataDir, 'rewind-blobs', sharedHash)), true, 'Blob still referenced by alive session must survive');
+      assert.equal(existsSync(join(cleanDataDir, 'rewind-blobs', brandNewHash)), true, 'Brand-new session blob must survive');
+
+      const undoAfter = JSON.parse(readFileSync(join(cleanDataDir, 'rewind-undo.json'), 'utf-8')).records;
+      assert.equal(undoAfter.some((r) => r.conversationId === deletedId), false, 'Deleted session undo record must be removed');
+      assert.equal(undoAfter.some((r) => r.conversationId === aliveId), true, 'Alive session undo record must remain');
+
+      // 14d. PreToolUse hourly GC must NOT prune deleted sessions, while SessionStart hook MUST prune them!
+      appendFileSync(
+        join(cleanDataDir, 'rewind-index.jsonl'),
+        JSON.stringify({ id: 'ckpt_del2', ts: tenMinAgo, conversationId: deletedId2, absPath: '/tmp/ws/gone2.ts', existed: true, blobHash: deletedOnlyHash2, size: 22 }) + '\n',
+        'utf-8',
+      );
+      const curState = loadAgentEditsState();
+      curState.editsByConversation[deletedId2] = ['/tmp/ws/gone2.ts'];
+      curState.conversationWorkspaces[deletedId2] = '/tmp/ws';
+      curState.conversationUpdatedAt = { ...(curState.conversationUpdatedAt || {}), [deletedId2]: tenMinAgo };
+      curState.recentEdits.push({ path: '/tmp/ws/gone2.ts', tool: 'edit_file', conversationId: deletedId2, ts: tenMinAgo });
+      writeFileSync(join(cleanDataDir, 'agent-edits.json'), JSON.stringify(curState, null, 2), 'utf-8');
+      const twoHoursAgo14 = new Date(now - 2 * 60 * 60 * 1000);
+      writeFileSync(join(cleanDataDir, '.last-gc'), String(now - 2 * 60 * 60 * 1000), 'utf-8');
+      utimesSync(join(cleanDataDir, '.last-gc'), twoHoursAgo14, twoHoursAgo14);
+
+      const preNoPruneTarget = join(tempRoot, 'pre-gc-no-prune.ts');
+      writeFileSync(preNoPruneTarget, 'export const z = 1;\n', 'utf-8');
+      execFileSync(
+        process.execPath,
+        [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs'), '--event', 'PreToolUse'],
+        {
+          cwd: tempRoot,
+          env: { ...process.env, PLUGIN_DATA: cleanDataDir, ANTIGRAVITY_APP_DATA_DIR: cleanAppDir },
+          input: JSON.stringify({ conversationId: aliveId, workspacePaths: [tempRoot], toolCall: { id: 'tc-pre-noprune', name: 'edit_file', args: { Path: preNoPruneTarget } } }),
+          encoding: 'utf-8',
+        },
+      );
+      assert.equal(loadRewindIndex().entries.some((e) => e.conversationId === deletedId2), true, 'PreToolUse hourly GC must NOT scan/prune deleted sessions');
+
+      const ssOut = execFileSync(
+        process.execPath,
+        [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs'), '--event', 'SessionStart'],
+        {
+          cwd: tempRoot,
+          env: { ...process.env, PLUGIN_DATA: cleanDataDir, ANTIGRAVITY_APP_DATA_DIR: cleanAppDir },
+          input: JSON.stringify({ conversationId: aliveId, workspacePaths: ['/tmp/ws'] }),
+          encoding: 'utf-8',
+        },
+      );
+      assert.equal(ssOut.trim(), '{}');
+      const stateAfterHook = loadAgentEditsState();
+      assert.equal(Boolean(stateAfterHook?.editsByConversation?.[deletedId2]), false, 'SessionStart hook must prune deleted session from agent-edits.json');
+      assert.equal(existsSync(join(cleanDataDir, 'rewind-blobs', deletedOnlyHash2)), false, 'SessionStart hook must sweep old deleted session exclusive blob');
+      assert.equal(loadRewindIndex().entries.some((e) => e.conversationId === deletedId2), false, 'SessionStart hook must prune deleted session checkpoints');
+      assert.equal(loadRewindIndex().entries.some((e) => e.conversationId === aliveId), true, 'SessionStart hook must keep alive session checkpoints');
+    } finally {
+      process.env.PLUGIN_DATA = prevPluginData14;
+      process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData14;
+    }
+  }
+  console.log('   ✓ Automatic cleanup of deleted sessions (storage-manager + SessionStart hook) passed');
+
+  console.log('15. Testing Top-Level Multi-Project Folder Grouping (extraWorkspaces + Worktrees + Other Bucket)...');
+  {
+    const pgBase = join(tempRoot, 'project-groups');
+    const projA = join(pgBase, 'proj-alpha');
+    const projB = join(pgBase, 'proj-beta');
+    const projBWt = join(projB, '.worktrees', 'feat-beta');
+    const extRepo = join(pgBase, 'ext-utils');
+    const nonGitScratch = join(pgBase, 'scratch-notes', 'note.md');
+
+    initGitRepo(projA);
+    writeFileSync(join(projA, 'a.ts'), 'export const a = 1;\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: projA, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init alpha'], { cwd: projA, stdio: 'ignore' });
+
+    initGitRepo(projB);
+    writeFileSync(join(projB, 'b.ts'), 'export const b = 1;\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: projB, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init beta'], { cwd: projB, stdio: 'ignore' });
+    mkdirSync(join(projB, '.worktrees'), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat-beta', projBWt], { cwd: projB, stdio: 'ignore' });
+    writeFileSync(join(projBWt, 'b.ts'), 'export const b = 2;\n', 'utf-8');
+
+    initGitRepo(extRepo);
+    writeFileSync(join(extRepo, 'ext.ts'), 'export const e = 1;\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: extRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init ext'], { cwd: extRepo, stdio: 'ignore' });
+    writeFileSync(join(extRepo, 'ext.ts'), 'export const e = 2;\n', 'utf-8');
+
+    mkdirSync(dirname(nonGitScratch), { recursive: true });
+    writeFileSync(nonGitScratch, '# scratch\n', 'utf-8');
+
+    const canonA = canonicalizePath(projA);
+    const canonB = canonicalizePath(projB);
+    const canonBWt = canonicalizePath(projBWt);
+    const canonExt = canonicalizePath(extRepo);
+
+    // 15a. Single configured repo with no external edits -> 1 group (UI hides project bar)
+    const singleGroupRes = await discoverSessionTargets({
+      anchorWorkspace: projA,
+      orderedSessionPaths: [],
+      skipCache: true,
+    });
+    assert.equal(singleGroupRes.projectGroups.length, 1, 'Single project with no external edits must have 1 group');
+    assert.equal(singleGroupRes.projectGroups[0].id, canonA);
+    assert.equal(singleGroupRes.projectGroups[0].isOther, false);
+    assert.equal(singleGroupRes.activeProjectGroupId, canonA);
+
+    // 15b. Multi-root Project (projA + projB) with no external edits -> 2 groups, no __other__, projB worktrees grouped under projB
+    const twoFoldersRes = await discoverSessionTargets({
+      anchorWorkspace: projA,
+      extraWorkspaces: [projB],
+      orderedSessionPaths: [join(projBWt, 'b.ts')],
+      skipCache: true,
+    });
+    assert.equal(twoFoldersRes.projectGroups.length, 2, 'Two Project folders with no external edits must produce 2 groups without Other');
+    assert.deepEqual(
+      twoFoldersRes.projectGroups.map((g) => g.id),
+      [canonA, canonB],
+      'Project groups must preserve Antigravity folder registration order',
+    );
+    const grpB = twoFoldersRes.projectGroups[1];
+    assert.equal(grpB.name, 'proj-beta');
+    assert.equal(grpB.targets.includes(canonB), true, 'projB root must belong to projB group');
+    assert.equal(grpB.targets.includes(canonBWt), true, 'projB linked worktree must be discovered and grouped under projB');
+    assert.equal(grpB.defaultTarget, canonBWt, 'projB defaultTarget must prefer latest session-edited worktree');
+    assert.equal(grpB.sessionCount, 1);
+    assert.equal(twoFoldersRes.selectedRoot, canonBWt);
+    assert.equal(twoFoldersRes.activeProjectGroupId, canonB);
+
+    // 15c. Add external unowned Git repo + non-Git scratch file -> 3rd __other__ group holds ONLY extRepo (not non-Git scratch)
+    const withOtherRes = await discoverSessionTargets({
+      anchorWorkspace: projA,
+      extraWorkspaces: [projB],
+      orderedSessionPaths: [join(projBWt, 'b.ts'), nonGitScratch, join(extRepo, 'ext.ts')],
+      skipCache: true,
+    });
+    assert.equal(withOtherRes.projectGroups.length, 3, 'External Git repo must create 3rd Other group');
+    assert.deepEqual(
+      withOtherRes.projectGroups.map((g) => g.id),
+      [canonA, canonB, OTHER_PROJECT_GROUP_ID],
+    );
+    const grpOther = withOtherRes.projectGroups[2];
+    assert.equal(grpOther.isOther, true);
+    assert.deepEqual(grpOther.targets, [canonExt], 'Other group must include external Git repo and exclude non-Git scratch');
+    assert.equal(grpOther.defaultTarget, canonExt);
+    assert.equal(grpOther.sessionCount, 1);
+    assert.equal(withOtherRes.selectedRoot, canonExt);
+    assert.equal(withOtherRes.activeProjectGroupId, OTHER_PROJECT_GROUP_ID);
+
+    // 15d. Explicitly selecting projA switches activeProjectGroupId back to projA while keeping all 3 groups
+    const switchBackRes = await discoverSessionTargets({
+      anchorWorkspace: projA,
+      extraWorkspaces: [projB],
+      explicitTarget: projA,
+      orderedSessionPaths: [join(projBWt, 'b.ts'), join(extRepo, 'ext.ts')],
+      skipCache: true,
+    });
+    assert.equal(switchBackRes.projectGroups.length, 3);
+    assert.equal(switchBackRes.selectedRoot, canonA);
+    assert.equal(switchBackRes.activeProjectGroupId, canonA);
+  }
+  console.log('   ✓ Top-level multi-project folder grouping (extraWorkspaces + worktrees + Other bucket) passed');
+
+  console.log('16. Testing Smart Opened-IDE Detection, Clean IDE Errors, Historical Turn Diff & Batch Diff...');
+  {
+    // 16a. JetBrains recentProjects.xml & VS Code storage.json parsers
+    const fakeHome = join(tempRoot, 'fake-home');
+    const jbProjA = join(fakeHome, 'code', 'alpha & beta');
+    const jbProjClosed = join(fakeHome, 'code', 'closed-proj');
+    const jbXml = `<application><component name="RecentProjectsManager"><option name="additionalInfo"><map>
+      <entry key="$USER_HOME$/code/alpha &amp; beta"><value><RecentProjectMetaInfo opened="true" /></value></entry>
+      <entry key="$USER_HOME$/code/closed-proj"><value><RecentProjectMetaInfo frameTitle="closed" /></value></entry>
+    </map></option></component></application>`;
+    const jbParsed = parseJetBrainsRecentProjectsXml(jbXml, fakeHome);
+    assert.deepEqual(jbParsed, [canonicalizePath(jbProjA)], 'Must extract only opened="true" JetBrains projects with decoded entities');
+    assert.equal(jbParsed.includes(canonicalizePath(jbProjClosed)), false);
+
+    const vscFolderA = join(tempRoot, 'vsc-open-a');
+    const vscFolderB = join(tempRoot, 'vsc-open-b');
+    const toFileUri = (p) => `file://${p.replace(/\\/g, '/').startsWith('/') ? '' : '/'}${p.replace(/\\/g, '/')}`;
+    const vscStorage = JSON.stringify({
+      windowsState: {
+        lastActiveWindow: { folder: toFileUri(vscFolderA) },
+        openedWindows: [{ folder: toFileUri(vscFolderB) }],
+      },
+    });
+    const vscParsed = parseVsCodeStorageJson(vscStorage);
+    assert.deepEqual(vscParsed, [canonicalizePath(vscFolderA), canonicalizePath(vscFolderB)]);
+
+    // 16b. recommendIdeForWorkspace priority: running IDE holding folder open > saved preference
+    const mockWs = join(tempRoot, 'smart-ide-ws');
+    const mockSub = join(mockWs, 'packages', 'web');
+    mkdirSync(mockSub, { recursive: true });
+    rememberWorkspaceIde(canonicalizePath(mockWs), 'idea');
+    const mockIdes = [
+      { id: 'idea', installed: true, running: true },
+      { id: 'zed', installed: true, running: true },
+      { id: 'vscode', installed: true, running: false },
+    ];
+    const openedInZed = new Map([['zed', [canonicalizePath(mockWs)]]]);
+    assert.equal(
+      recommendIdeForWorkspace(mockIdes, mockWs, [], { openedWorkspacesByIde: openedInZed }),
+      'zed',
+      'Running IDE that has current folder open must override saved workspace IDE',
+    );
+    assert.equal(
+      recommendIdeForWorkspace(mockIdes, mockSub, [], { openedWorkspacesByIde: openedInZed }),
+      'zed',
+      'Child folder inside an opened monorepo root must also match that running IDE',
+    );
+    const openedInBoth = new Map([
+      ['zed', [canonicalizePath(mockWs)]],
+      ['idea', [canonicalizePath(mockWs)]],
+    ]);
+    assert.equal(
+      recommendIdeForWorkspace(mockIdes, mockWs, [], { openedWorkspacesByIde: openedInBoth }),
+      'idea',
+      'When two running IDEs both have the folder open, saved preference must break the tie',
+    );
+    assert.equal(
+      recommendIdeForWorkspace(mockIdes, mockWs, [], { openedWorkspacesByIde: new Map() }),
+      'idea',
+      'When no running IDE has the folder open, must fall back to saved workspace IDE',
+    );
+    assert.equal(
+      matchOpenedIdeForWorkspace(mockIdes, mockWs, new Map([['vscode', [canonicalizePath(mockWs)]]])),
+      null,
+      'Non-running IDE must never be matched as currently open',
+    );
+
+    // 16c. cleanIdeProcessError filters harmless JVM/agent noise and keeps stdout error + exit code
+    const noisyStderr = [
+      'WARNING: package jdk.internal.org.objectweb.asm not in java.base',
+      'WARNING: package jdk.internal.org.objectweb.asm.tree not in java.base',
+      '================',
+      'ja-netfilter 2022.2.0',
+      'A javaagent framework :)',
+    ].join('\n');
+    assert.equal(cleanIdeProcessError('', noisyStderr, 1, null), '进程退出码 1');
+    assert.equal(
+      cleanIdeProcessError('Cannot connect to running IDE instance', noisyStderr, 1, null),
+      'Cannot connect to running IDE instance (exit 1)',
+    );
+
+    // 16d. Historical Turn-scoped & Session-scoped external Diff reconstruction (#10 + #6)
+    const tdRepo = join(tempRoot, 'turn-diff-repo');
+    initGitRepo(tdRepo);
+    const tdFile = join(tdRepo, 'src', 'calc.ts');
+    const tdFile2 = join(tdRepo, 'src', 'extra.ts');
+    mkdirSync(join(tdRepo, 'src'), { recursive: true });
+    writeFileSync(tdFile, 'export const v = 0;\n', 'utf-8');
+    writeFileSync(tdFile2, 'export const e = 0;\n', 'utf-8');
+    writeFileSync(join(tdRepo, 'package-lock.json'), '{"lockfileVersion":3}\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: tdRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init v0'], { cwd: tdRepo, stdio: 'ignore' });
+
+    // Simulate pre-session change (v0 -> v1), Turn 1 (v1 -> v2), Turn 2 (v2 -> v3 + extra.ts)
+    const v1 = 'export const v = 1;\n';
+    const v2 = 'export const v = 2;\n';
+    const v3 = 'export const v = 3;\n';
+    writeFileSync(tdFile, v3, 'utf-8');
+    writeFileSync(tdFile2, 'export const e = 2;\n', 'utf-8');
+    writeFileSync(join(tdRepo, 'package-lock.json'), '{"lockfileVersion":4}\n', 'utf-8');
+
+    const tdConvId = '55555555-5555-4555-8555-555555555555';
+    const tdLogsDir = join(tempAppData, 'brain', tdConvId, '.system_generated', 'logs');
+    mkdirSync(tdLogsDir, { recursive: true });
+    const canonTdFile = canonicalizePath(tdFile);
+    const canonTdFile2 = canonicalizePath(tdFile2);
+    writeFileSync(
+      join(tdLogsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Turn 1 update calc', created_at: '2026-12-01T10:00:00Z' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T10:00:02Z',
+          tool_calls: [{ id: 'tc_td_1', name: 'edit_file', args: { Path: canonTdFile, Target: 'export const v = 1;', Replacement: 'export const v = 2;' } }],
+        }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'tc_td_1', content: `Made 1 replacement in ${canonTdFile} starting at line 1` }),
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Turn 2 update calc and extra', created_at: '2026-12-01T10:01:00Z' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T10:01:02Z',
+          tool_calls: [
+            { id: 'tc_td_2', name: 'edit_file', args: { Path: canonTdFile, Target: 'export const v = 2;', Replacement: 'export const v = 3;' } },
+            { id: 'tc_td_3', name: 'edit_file', args: { Path: canonTdFile2, Target: 'export const e = 0;', Replacement: 'export const e = 2;' } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'tc_td_2', content: `Made 1 replacement in ${canonTdFile} starting at line 1` }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'tc_td_3', content: `Made 1 replacement in ${canonTdFile2} starting at line 1` }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+
+    // First test WITHOUT PreToolUse snapshots (reverse-patch historical turn reconstruction)
+    invalidateRewindCaches();
+    const t1NoSnap = await resolveScopedFileBeforeAfter({
+      workspace: tdRepo,
+      relPath: 'src/calc.ts',
+      scope: 'turn',
+      conversationId: tdConvId,
+      turnNumber: 1,
+    });
+    assert.equal(t1NoSnap.ok, true);
+    assert.equal(t1NoSnap.beforeBuf.toString('utf-8'), v1, 'Turn 1 without snapshot must reconstruct v1 as before');
+    assert.equal(t1NoSnap.afterBuf.toString('utf-8'), v2, 'Turn 1 without snapshot must reconstruct v2 (NOT v3!) as after');
+    assert.equal(t1NoSnap.canUseLiveRightFile, false, 'Historical Turn 1 must use snapshot right file, never live Turn 2 file');
+
+    // Now write exact PreToolUse snapshots for Turn 1 (v1) and Turn 2 (v2)
+    const blobsDir16 = join(tempDataDir, 'rewind-blobs');
+    mkdirSync(blobsDir16, { recursive: true });
+    const { createHash } = await import('node:crypto');
+    const hashV1 = createHash('sha256').update(v1).digest('hex');
+    const hashV2 = createHash('sha256').update(v2).digest('hex');
+    writeFileSync(join(blobsDir16, hashV1), v1, 'utf-8');
+    writeFileSync(join(blobsDir16, hashV2), v2, 'utf-8');
+    appendFileSync(
+      join(tempDataDir, 'rewind-index.jsonl'),
+      [
+        JSON.stringify({ id: 'ckpt_td_1', ts: Date.parse('2026-12-01T10:00:01Z'), conversationId: tdConvId, toolCallId: 'tc_td_1', absPath: canonTdFile, existed: true, blobHash: hashV1, size: v1.length }),
+        JSON.stringify({ id: 'ckpt_td_2', ts: Date.parse('2026-12-01T10:01:01Z'), conversationId: tdConvId, toolCallId: 'tc_td_2', absPath: canonTdFile, existed: true, blobHash: hashV2, size: v2.length }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    invalidateRewindCaches();
+
+    const t1WithSnap = await resolveScopedFileBeforeAfter({
+      workspace: tdRepo,
+      relPath: 'src/calc.ts',
+      scope: 'turn',
+      conversationId: tdConvId,
+      turnNumber: 1,
+    });
+    assert.equal(t1WithSnap.ok, true);
+    assert.equal(t1WithSnap.beforeBuf.toString('utf-8'), v1);
+    assert.equal(t1WithSnap.afterBuf.toString('utf-8'), v2);
+    assert.equal(t1WithSnap.canUseLiveRightFile, false);
+
+    const t2WithSnap = await resolveScopedFileBeforeAfter({
+      workspace: tdRepo,
+      relPath: 'src/calc.ts',
+      scope: 'turn',
+      conversationId: tdConvId,
+      turnNumber: 2,
+    });
+    assert.equal(t2WithSnap.ok, true);
+    assert.equal(t2WithSnap.beforeBuf.toString('utf-8'), v2);
+    assert.equal(t2WithSnap.afterBuf.toString('utf-8'), v3);
+    assert.equal(t2WithSnap.canUseLiveRightFile, true, 'Latest turn may open live disk file on right side for direct editing');
+
+    const sessSnap = await resolveScopedFileBeforeAfter({
+      workspace: tdRepo,
+      relPath: 'src/calc.ts',
+      scope: 'session',
+      conversationId: tdConvId,
+    });
+    assert.equal(sessSnap.ok, true);
+    assert.equal(sessSnap.beforeBuf.toString('utf-8'), v1, 'Session diff must start from earliest session snapshot (v1)');
+    assert.equal(sessSnap.afterBuf.toString('utf-8'), v3);
+
+    const gitSnap = await resolveScopedFileBeforeAfter({
+      workspace: tdRepo,
+      relPath: 'src/calc.ts',
+      scope: 'git',
+      conversationId: tdConvId,
+    });
+    assert.equal(gitSnap.ok, true);
+    assert.equal(gitSnap.beforeBuf.toString('utf-8'), 'export const v = 0;\n', 'Git diff must compare against HEAD (v0)');
+    assert.equal(gitSnap.afterBuf.toString('utf-8'), v3);
+
+    // 16e. Batch all-files diff resolution per scope + recursive diff-cache cleanup
+    const batchT1 = await resolveAllScopedFilesBeforeAfter({
+      workspace: tdRepo,
+      scope: 'turn',
+      conversationId: tdConvId,
+      turnNumber: 1,
+    });
+    assert.equal(batchT1.ok, true);
+    assert.deepEqual(batchT1.files.map((f) => f.relPath), ['src/calc.ts'], 'Turn 1 batch diff must include only Turn 1 files');
+
+    const batchGitCodeOnly = await resolveAllScopedFilesBeforeAfter({
+      workspace: tdRepo,
+      scope: 'git',
+      hideNoise: true,
+    });
+    assert.equal(batchGitCodeOnly.ok, true);
+    assert.equal(batchGitCodeOnly.files.some((f) => f.relPath === 'package-lock.json'), false, 'hideNoise must exclude lockfiles in git batch diff');
+    assert.equal(batchGitCodeOnly.files.some((f) => f.relPath === 'src/calc.ts'), true);
+
+    const batchDir = join(tempDataDir, 'diff-cache', 'batch-turn-1-abcd1234', 'before');
+    mkdirSync(batchDir, { recursive: true });
+    writeFileSync(join(batchDir, 'calc.ts'), v1, 'utf-8');
+    const statsWithBatch = getStorageStats();
+    assert.ok(statsWithBatch.diffCacheBytes >= v1.length, 'getStorageStats must count files inside diff-cache/batch-* subdirectories');
+    await runStorageCleanup({ mode: 'manual' });
+    assert.equal(existsSync(join(tempDataDir, 'diff-cache', 'batch-turn-1-abcd1234')), false, 'Manual cleanup must recursively remove diff-cache/batch-* directories');
+  }
+  console.log('   ✓ Smart opened-IDE detection, clean IDE errors, historical turn diff & batch diff passed');
 
   console.log('\nALL v2.1.0 REGRESSION TESTS PASSED!');
 } finally {

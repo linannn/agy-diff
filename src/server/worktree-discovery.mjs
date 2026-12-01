@@ -7,6 +7,7 @@ import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path
 const execFileAsync = promisify(execFile);
 
 export const MAX_DISCOVERED_WORKTREES = 24;
+export const OTHER_PROJECT_GROUP_ID = '__other__';
 const TARGETS_CACHE_TTL_MS = 2500;
 const targetsCache = new Map(); // cacheKey -> { ts, value }
 
@@ -339,46 +340,69 @@ export async function discoverSessionTargets({
     return cached.value;
   }
 
-  // Map canonical target root -> { root, kind: 'root'|'worktree'|'external', parentRepo, repoName, worktreeName, relRoot, branch, sessionCount, dirtyCount, activityMs }
+  // Map canonical target root -> { root, kind: 'root'|'worktree'|'external', parentRepo, repoName, worktreeName, relRoot, branch, sessionCount, dirtyCount, activityMs, projectGroupId }
   const targetMap = new Map();
+  // Preserve Antigravity Project folder registration order (`anchorWorkspace` + `extraWorkspaces`)
+  const configuredGroups = new Map(); // groupId -> { id, name, isOther: false, order, rootPath }
 
-  let anchorGitRoot = anchorCanon ? findNearestGitRootSync(anchorCanon) : '';
-  if (!anchorGitRoot && anchorCanon) {
-    try {
-      const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: anchorCanon, timeout: 2000 });
-      if (stdout.trim()) anchorGitRoot = canonicalizePath(stdout.trim());
-    } catch {
-      anchorGitRoot = '';
+  const registerConfiguredWorkspace = async (wsCanon) => {
+    if (!wsCanon || !existsSync(wsCanon) || targetMap.size >= MAX_DISCOVERED_WORKTREES) {
+      return { gitRoot: '', mainRepoRoot: wsCanon, groupId: '' };
     }
-  }
-
-  // Determine the main repository root if `anchorGitRoot` itself is a linked worktree or main repo
-  let mainRepoRoot = anchorGitRoot || anchorCanon;
-  if (anchorGitRoot) {
-    try {
-      const { stdout } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], {
-        cwd: anchorGitRoot,
-        timeout: 3000,
-      });
-      const wtItems = parseWorktreeListPorcelain(stdout);
-      if (wtItems.length > 0 && existsSync(wtItems[0].path)) {
-        mainRepoRoot = canonicalizePath(wtItems[0].path);
+    let gitRoot = findNearestGitRootSync(wsCanon);
+    if (!gitRoot) {
+      try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: wsCanon, timeout: 2000 });
+        if (stdout.trim()) gitRoot = canonicalizePath(stdout.trim());
+      } catch {
+        gitRoot = '';
       }
-      const mainRepoName = basename(mainRepoRoot);
-      for (let i = 0; i < wtItems.length; i++) {
-        const item = wtItems[i];
-        if (!existsSync(item.path) || targetMap.size >= MAX_DISCOVERED_WORKTREES) continue;
-        const wtCanon = canonicalizePath(item.path);
-        const isMain = i === 0 || wtCanon === mainRepoRoot;
-        const relToMain = !isMain ? relative(mainRepoRoot, wtCanon).replace(/\\/g, '/') : '';
-        const insideMain = !isMain && isStrictSubpath(relToMain);
-        const wtName = isMain
-          ? ''
-          : (insideMain ? formatWorktreeLabel(relToMain) : basename(wtCanon));
+    }
+
+    let mainRepoRoot = gitRoot || wsCanon;
+    let wtItems = [];
+    if (gitRoot) {
+      try {
+        const { stdout } = await execFileAsync('git', ['worktree', 'list', '--porcelain'], {
+          cwd: gitRoot,
+          timeout: 3000,
+        });
+        wtItems = parseWorktreeListPorcelain(stdout);
+        if (wtItems.length > 0 && existsSync(wtItems[0].path)) {
+          mainRepoRoot = canonicalizePath(wtItems[0].path);
+        }
+      } catch {
+        wtItems = [];
+      }
+    }
+
+    const groupId = mainRepoRoot || wsCanon;
+    if (!configuredGroups.has(groupId)) {
+      configuredGroups.set(groupId, {
+        id: groupId,
+        name: basename(groupId),
+        isOther: false,
+        order: configuredGroups.size,
+        rootPath: groupId,
+      });
+    }
+
+    const mainRepoName = basename(groupId);
+    for (let i = 0; i < wtItems.length; i++) {
+      const item = wtItems[i];
+      if (!existsSync(item.path) || targetMap.size >= MAX_DISCOVERED_WORKTREES) continue;
+      const wtCanon = canonicalizePath(item.path);
+      const isMain = i === 0 || wtCanon === groupId;
+      const relToMain = !isMain ? relative(groupId, wtCanon).replace(/\\/g, '/') : '';
+      const insideMain = !isMain && isStrictSubpath(relToMain);
+      const wtName = isMain
+        ? ''
+        : (insideMain ? formatWorktreeLabel(relToMain) : basename(wtCanon));
+      if (!targetMap.has(wtCanon)) {
         targetMap.set(wtCanon, {
           root: wtCanon,
           kind: isMain ? 'root' : 'worktree',
-          parentRepo: mainRepoRoot,
+          parentRepo: groupId,
           repoName: mainRepoName,
           worktreeName: wtName,
           relRoot: insideMain ? relToMain : '',
@@ -386,102 +410,86 @@ export async function discoverSessionTargets({
           sessionCount: 0,
           dirtyCount: 0,
           activityMs: 0,
+          projectGroupId: groupId,
         });
       }
-    } catch {
-      // fallback below
     }
-  }
 
-  // Ensure anchor base root is registered + scan `.worktree/*` containers (supports standalone clones in `.worktree/`)
-  const scanBase = mainRepoRoot || anchorCanon;
-  if (scanBase && existsSync(scanBase)) {
-    if (!targetMap.has(scanBase) && hasGitMarker(scanBase)) {
-      targetMap.set(scanBase, {
-        root: scanBase,
-        kind: 'root',
-        parentRepo: scanBase,
-        repoName: basename(scanBase),
-        worktreeName: '',
-        relRoot: '',
-        branch: '',
-        sessionCount: 0,
-        dirtyCount: 0,
-        activityMs: 0,
-      });
+    if (existsSync(groupId)) {
+      if (!targetMap.has(groupId) && hasGitMarker(groupId) && targetMap.size < MAX_DISCOVERED_WORKTREES) {
+        targetMap.set(groupId, {
+          root: groupId,
+          kind: 'root',
+          parentRepo: groupId,
+          repoName: mainRepoName,
+          worktreeName: '',
+          relRoot: '',
+          branch: '',
+          sessionCount: 0,
+          dirtyCount: 0,
+          activityMs: 0,
+          projectGroupId: groupId,
+        });
+      }
+      for (const nestedAbs of scanNestedWorktreeDirs(groupId)) {
+        if (targetMap.has(nestedAbs) || targetMap.size >= MAX_DISCOVERED_WORKTREES) continue;
+        const relRoot = relative(groupId, nestedAbs).replace(/\\/g, '/');
+        targetMap.set(nestedAbs, {
+          root: nestedAbs,
+          kind: 'worktree',
+          parentRepo: groupId,
+          repoName: mainRepoName,
+          worktreeName: formatWorktreeLabel(relRoot),
+          relRoot,
+          branch: '',
+          sessionCount: 0,
+          dirtyCount: 0,
+          activityMs: 0,
+          projectGroupId: groupId,
+        });
+      }
+      // Non-git workspace fallback (if neither root nor nested worktrees have `.git`)
+      const hasAnyInGroup = [...targetMap.values()].some((t) => t.projectGroupId === groupId);
+      if (!hasAnyInGroup && targetMap.size < MAX_DISCOVERED_WORKTREES) {
+        targetMap.set(groupId, {
+          root: groupId,
+          kind: 'root',
+          parentRepo: groupId,
+          repoName: mainRepoName,
+          worktreeName: '',
+          relRoot: '',
+          branch: '',
+          sessionCount: 0,
+          dirtyCount: 0,
+          activityMs: 0,
+          projectGroupId: groupId,
+        });
+      }
     }
-    for (const nestedAbs of scanNestedWorktreeDirs(scanBase)) {
-      if (targetMap.has(nestedAbs) || targetMap.size >= MAX_DISCOVERED_WORKTREES) continue;
-      const relRoot = relative(scanBase, nestedAbs).replace(/\\/g, '/');
-      targetMap.set(nestedAbs, {
-        root: nestedAbs,
-        kind: 'worktree',
-        parentRepo: scanBase,
-        repoName: basename(scanBase),
-        worktreeName: formatWorktreeLabel(relRoot),
-        relRoot,
-        branch: '',
-        sessionCount: 0,
-        dirtyCount: 0,
-        activityMs: 0,
-      });
-    }
-    // Non-git workspace fallback (if neither root nor nested worktrees have `.git`)
-    if (targetMap.size === 0) {
-      targetMap.set(scanBase, {
-        root: scanBase,
-        kind: 'root',
-        parentRepo: scanBase,
-        repoName: basename(scanBase),
-        worktreeName: '',
-        relRoot: '',
-        branch: '',
-        sessionCount: 0,
-        dirtyCount: 0,
-        activityMs: 0,
-      });
-    }
-  }
 
-  // Also register any extra workspace folders attached to a multi-root Antigravity project
+    return { gitRoot, mainRepoRoot: groupId, groupId };
+  };
+
+  const primaryInfo = anchorCanon
+    ? await registerConfiguredWorkspace(anchorCanon)
+    : { gitRoot: '', mainRepoRoot: '', groupId: '' };
+  const anchorGitRoot = primaryInfo.gitRoot;
+  const mainRepoRoot = primaryInfo.mainRepoRoot || anchorCanon;
+
+  // Register every extra workspace folder attached to a multi-root Antigravity Project as a first-class project group
+  const seenConfigCanons = new Set(anchorCanon ? [anchorCanon] : []);
   for (const extraCanon of extraCanons) {
-    if (targetMap.size >= MAX_DISCOVERED_WORKTREES) break;
-    const extraRoot = findNearestGitRootSync(extraCanon) || extraCanon;
-    if (!targetMap.has(extraRoot)) {
-      targetMap.set(extraRoot, {
-        root: extraRoot,
-        kind: 'external',
-        parentRepo: extraRoot,
-        repoName: basename(extraRoot),
-        worktreeName: '',
-        relRoot: '',
-        branch: '',
-        sessionCount: 0,
-        dirtyCount: 0,
-        activityMs: 0,
-      });
-    }
-    for (const nestedAbs of scanNestedWorktreeDirs(extraRoot)) {
-      if (targetMap.has(nestedAbs) || targetMap.size >= MAX_DISCOVERED_WORKTREES) continue;
-      const relRoot = relative(extraRoot, nestedAbs).replace(/\\/g, '/');
-      targetMap.set(nestedAbs, {
-        root: nestedAbs,
-        kind: 'worktree',
-        parentRepo: extraRoot,
-        repoName: basename(extraRoot),
-        worktreeName: formatWorktreeLabel(relRoot),
-        relRoot,
-        branch: '',
-        sessionCount: 0,
-        dirtyCount: 0,
-        activityMs: 0,
-      });
-    }
+    if (seenConfigCanons.has(extraCanon)) continue;
+    seenConfigCanons.add(extraCanon);
+    await registerConfiguredWorkspace(extraCanon);
   }
 
   // Discover any OTHER Git repos / worktrees touched in this conversation (`orderedSessionPaths`)!
   const seenSessionFilesPerRoot = new Map(); // root -> Set<absPath>
+  const latestSessionTargetByGroup = new Map(); // projectGroupId -> targetRoot
   let latestSessionTargetRoot = '';
+
+  const nonGitConfiguredRoots = [...configuredGroups.keys()].filter((g) => !hasGitMarker(g));
 
   for (const rawPath of orderedSessionPaths) {
     if (!rawPath) continue;
@@ -489,8 +497,11 @@ export async function discoverSessionTargets({
     let ownerRoot = findNearestGitRootSync(absPath);
 
     if (!ownerRoot) {
-      // Non-git file: attribute to anchorCanon if strictly inside it (excluding removed .worktree/* containers)
-      if (anchorCanon && isDirectMemberOfRoot(anchorCanon, absPath)) {
+      // Non-git file: attribute to any configured non-Git project folder that directly contains it
+      const matchedNonGit = nonGitConfiguredRoots.find((r) => isDirectMemberOfRoot(r, absPath));
+      if (matchedNonGit) {
+        ownerRoot = matchedNonGit;
+      } else if (anchorCanon && isDirectMemberOfRoot(anchorCanon, absPath)) {
         ownerRoot = anchorCanon;
       } else {
         continue;
@@ -501,7 +512,7 @@ export async function discoverSessionTargets({
     }
 
     if (!targetMap.has(ownerRoot) && existsSync(ownerRoot) && targetMap.size < MAX_DISCOVERED_WORKTREES) {
-      // Check if this external path is a worktree of some other repo or a standalone repo
+      // Check if this external path is a worktree of a configured project or an unowned external repo
       const linked = isLinkedWorktreeRoot(ownerRoot);
       let parentRepo = ownerRoot;
       let repoName = basename(ownerRoot);
@@ -516,6 +527,7 @@ export async function discoverSessionTargets({
           wtName = basename(ownerRoot);
         }
       }
+      const groupId = configuredGroups.has(parentRepo) ? parentRepo : OTHER_PROJECT_GROUP_ID;
       targetMap.set(ownerRoot, {
         root: ownerRoot,
         kind: linked ? 'worktree' : 'external',
@@ -527,13 +539,16 @@ export async function discoverSessionTargets({
         sessionCount: 0,
         dirtyCount: 0,
         activityMs: 0,
+        projectGroupId: groupId,
       });
     }
 
-    if (targetMap.has(ownerRoot)) {
+    const hitTarget = targetMap.get(ownerRoot);
+    if (hitTarget) {
       if (!seenSessionFilesPerRoot.has(ownerRoot)) seenSessionFilesPerRoot.set(ownerRoot, new Set());
       seenSessionFilesPerRoot.get(ownerRoot).add(absPath);
       latestSessionTargetRoot = ownerRoot;
+      latestSessionTargetByGroup.set(hitTarget.projectGroupId, ownerRoot);
     }
   }
 
@@ -546,6 +561,7 @@ export async function discoverSessionTargets({
   if (explicitCanon && !targetMap.has(explicitCanon) && existsSync(explicitCanon)) {
     const gitTop = findNearestGitRootSync(explicitCanon) || explicitCanon;
     if (!targetMap.has(gitTop)) {
+      const groupId = configuredGroups.has(gitTop) ? gitTop : OTHER_PROJECT_GROUP_ID;
       targetMap.set(gitTop, {
         root: gitTop,
         kind: 'external',
@@ -557,6 +573,7 @@ export async function discoverSessionTargets({
         sessionCount: 0,
         dirtyCount: 0,
         activityMs: 0,
+        projectGroupId: groupId,
       });
     }
   }
@@ -576,18 +593,79 @@ export async function discoverSessionTargets({
   }
 
   const distinctParentRepos = new Set(targetList.map((t) => t.parentRepo)).size;
-  const hasMultipleProjects = distinctParentRepos > 1;
+  const hasMultipleProjects = distinctParentRepos > 1 || configuredGroups.size > 1;
 
-  // Sort: primary repo root first -> its worktrees -> external repos touched in session
+  // Sort: configured Project folders in registration order (root first -> worktrees) -> unowned external targets
+  const groupOrderOf = (t) => {
+    const g = configuredGroups.get(t.projectGroupId);
+    return g ? g.order : 9999;
+  };
   targetList.sort((a, b) => {
-    const groupA = a.parentRepo === mainRepoRoot ? 0 : 1;
-    const groupB = b.parentRepo === mainRepoRoot ? 0 : 1;
-    if (groupA !== groupB) return groupA - groupB;
+    const orderA = groupOrderOf(a);
+    const orderB = groupOrderOf(b);
+    if (orderA !== orderB) return orderA - orderB;
     if (a.kind === 'root' && b.kind !== 'root') return -1;
     if (b.kind === 'root' && a.kind !== 'root') return 1;
     if (b.sessionCount !== a.sessionCount) return b.sessionCount - a.sessionCount;
     return a.root.localeCompare(b.root);
   });
+
+  // Build ordered projectGroups: every configured Project folder + conditional "Other" bucket for unowned targets
+  const targetsByGroup = new Map();
+  for (const t of targetList) {
+    const gid = t.projectGroupId || OTHER_PROJECT_GROUP_ID;
+    if (!targetsByGroup.has(gid)) targetsByGroup.set(gid, []);
+    targetsByGroup.get(gid).push(t);
+  }
+
+  const pickGroupDefaultTarget = (gid, groupTargets) => {
+    if (!groupTargets || groupTargets.length === 0) return '';
+    const latestInGroup = latestSessionTargetByGroup.get(gid);
+    if (latestInGroup && groupTargets.some((t) => t.root === latestInGroup)) return latestInGroup;
+    const withSession = groupTargets.filter((t) => t.sessionCount > 0);
+    if (withSession.length > 0) {
+      return [...withSession].sort((a, b) => b.sessionCount - a.sessionCount || b.activityMs - a.activityMs)[0].root;
+    }
+    const primary = groupTargets.find((t) => t.kind === 'root') || groupTargets[0];
+    if (primary && primary.dirtyCount === 0 && groupTargets.length > 1) {
+      const dirtyOthers = groupTargets
+        .filter((t) => t.root !== primary.root && t.dirtyCount > 0)
+        .sort((a, b) => b.activityMs - a.activityMs);
+      if (dirtyOthers.length > 0) return dirtyOthers[0].root;
+    }
+    return primary.root;
+  };
+
+  const projectGroups = [];
+  for (const g of configuredGroups.values()) {
+    const gTargets = targetsByGroup.get(g.id) || [];
+    if (gTargets.length === 0) continue;
+    projectGroups.push({
+      id: g.id,
+      name: g.name,
+      isOther: false,
+      order: g.order,
+      rootPath: g.rootPath,
+      sessionCount: gTargets.reduce((s, t) => s + (t.sessionCount || 0), 0),
+      dirtyCount: gTargets.reduce((s, t) => s + (t.dirtyCount || 0), 0),
+      defaultTarget: pickGroupDefaultTarget(g.id, gTargets),
+      targets: gTargets.map((t) => t.root),
+    });
+  }
+  const otherTargets = targetsByGroup.get(OTHER_PROJECT_GROUP_ID) || [];
+  if (otherTargets.length > 0) {
+    projectGroups.push({
+      id: OTHER_PROJECT_GROUP_ID,
+      name: '',
+      isOther: true,
+      order: 9999,
+      rootPath: otherTargets[0].root,
+      sessionCount: otherTargets.reduce((s, t) => s + (t.sessionCount || 0), 0),
+      dirtyCount: otherTargets.reduce((s, t) => s + (t.dirtyCount || 0), 0),
+      defaultTarget: pickGroupDefaultTarget(OTHER_PROJECT_GROUP_ID, otherTargets),
+      targets: otherTargets.map((t) => t.root),
+    });
+  }
 
   // Auto-select recommended target when user hasn't manually picked one in this session:
   // 1. Explicit target (if valid)
@@ -623,12 +701,16 @@ export async function discoverSessionTargets({
     if (!selectedRoot) selectedRoot = defaultAnchor;
   }
 
+  const activeProjectGroupId = targetMap.get(selectedRoot)?.projectGroupId || projectGroups[0]?.id || '';
+
   const value = {
     anchorRoot: mainRepoRoot || anchorCanon,
     selectedRoot,
     latestSessionTargetRoot,
     hasMultipleProjects,
     targets: targetList,
+    projectGroups,
+    activeProjectGroupId,
   };
   targetsCache.set(cacheKey, { ts: now, value });
   if (targetsCache.size > 24) {

@@ -32,6 +32,10 @@ import { createTranslator, resolveUiLang } from './i18n.js';
   let cacheGen = 0;
   let toastTimer = null;
   let filterDebounceTimer = null;
+  let dockHideTimer = null;
+  let dockLastScrollY = 0;
+  let dockHovered = false;
+  let dockFocused = false;
   let imeComposing = false;
   let renderCtx = { scopeInfo: null, fileByPath: new Map() };
   const IS_MAC_UI = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
@@ -58,6 +62,8 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     anchorWorkspace: '',
     lastConvId: '',
     manualTargetByConv: new Map(), // convKey -> targetRootPath
+    lastTargetByGroup: new Map(), // projectGroupId -> last viewed targetRootPath
+    lastOpenedByIdeByWs: new Map(), // workspace -> last detected openedByIde
     selectedIde: '',
     savedIde: '',
     mode: 'cli',
@@ -284,10 +290,13 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     const actionsHtml = actions.length
       ? `<div class="toast-actions">${actions.map((a, idx) => `<button class="toast-action-btn ${a.primary ? 'primary' : ''}" data-toast-action="${idx}">${esc(a.label)}</button>`).join('')}</div>`
       : '';
+    const cmdHtml = !state.toast.ok && state.toast.cmd
+      ? `<details class="toast-details"><summary>${esc(t('toastCmdDetails'))}</summary><code title="${esc(state.toast.cmd)}">${esc(state.toast.cmd)}</code></details>`
+      : '';
     host.innerHTML = `<div class="toast ${state.toast.ok ? 'ok' : 'err'}">
       <div class="toast-body">
         <div>${esc(state.toast.text)}</div>
-        ${state.toast.cmd ? `<code title="${esc(state.toast.cmd)}">${esc(state.toast.cmd)}</code>` : ''}
+        ${cmdHtml}
         ${actionsHtml}
       </div>
       <button class="toast-close" id="btn-toast-close" title="${esc(t('closeTip'))}">×</button>
@@ -554,6 +563,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     const cKey = convId || '__default__';
     if (convId !== state.lastConvId) {
       state.lastConvId = convId;
+      state.lastTargetByGroup.clear();
       state.selectedTurn = null;
       state.rewindConfirm = null;
       state.commentTarget = null;
@@ -610,6 +620,9 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       state.etag = res.etag || '';
       state.anchorWorkspace = res.anchorWorkspace || anchor || res.workspace || '';
       state.workspace = res.workspace || manualTarget || anchor || '';
+      if (res.activeProjectGroupId && state.workspace) {
+        state.lastTargetByGroup.set(res.activeProjectGroupId, state.workspace);
+      }
       if (manualTarget && res.workspace !== manualTarget && !(res.targets || []).some((t) => t.root === manualTarget) && res.diff?.ok !== false) {
         state.manualTargetByConv.delete(cKey);
       }
@@ -620,8 +633,15 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         state.uiLang = res.prefs.uiLang || 'auto';
         state.autoRefresh = res.prefs.autoRefresh !== false;
       }
+      const prevOpenedByIde = state.lastOpenedByIdeByWs.get(state.workspace) || '';
+      const nextOpenedByIde = res.openedByIde || '';
+      if (state.workspace) state.lastOpenedByIdeByWs.set(state.workspace, nextOpenedByIde);
+
       if (!state.selectedIde || prevWorkspace !== state.workspace) {
         state.selectedIde = res.recommendedIde || 'vscode';
+      } else if (nextOpenedByIde && nextOpenedByIde !== prevOpenedByIde) {
+        // Folder was newly opened in a running IDE -> auto-follow that IDE
+        state.selectedIde = nextOpenedByIde;
       }
       ensureValidSelectedIde(res.ides || [], res.recommendedIde);
 
@@ -676,7 +696,6 @@ import { createTranslator, resolveUiLang } from './i18n.js';
 
   async function triggerJump(file, line, label) {
     const ide = state.selectedIde || 'vscode';
-    showToast({ ok: true, text: t('toastJumping', { ide: ide.toUpperCase(), label }), cmd: '' });
     try {
       const res = await apiPost('/api/jump', {
         ide,
@@ -689,8 +708,8 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       });
       if (res.ok) {
         showToast(
-          { ok: true, text: t('toastJumped', { ide: res.ideName, line: res.line }), cmd: res.command || '' },
-          { autoHideMs: 4000 },
+          { ok: true, text: t('toastJumped', { ide: res.ideName, line: res.line }), cmd: '' },
+          { autoHideMs: 1800 },
         );
       } else {
         showToast({ ok: false, text: t('toastJumpFailed', { err: res.error || t('unknownErr') }), cmd: res.command || '' });
@@ -702,21 +721,59 @@ import { createTranslator, resolveUiLang } from './i18n.js';
 
   async function triggerIdeDiff(relPath, oldPath = '') {
     const ide = state.selectedIde || 'vscode';
-    showToast({ ok: true, text: t('toastDiffOpening', { ide: ide.toUpperCase(), path: relPath }), cmd: '' });
+    const scopeInfo = getActiveScopeInfo();
+    const convId = activeConvId();
+    const turnNum = scopeInfo.scope === 'turn'
+      ? (state.data?.turnView?.selectedTurn?.turnNumber || state.selectedTurn || null)
+      : null;
     try {
       const res = await apiPost('/api/open-diff', {
         ide,
         workspace: state.workspace,
+        anchor: state.anchorWorkspace || state.clientWorkspace || '',
         relPath,
+        scope: scopeInfo.scope,
+        ...(convId ? { conversationId: convId } : {}),
+        ...(turnNum ? { turnNumber: turnNum } : {}),
         ...(oldPath ? { oldPath } : {}),
       });
       if (res.ok) {
         showToast(
-          { ok: true, text: t('toastDiffOpened', { ide: res.ideName }), cmd: res.command || '' },
-          { autoHideMs: 4500 },
+          { ok: true, text: t('toastDiffOpened', { ide: res.ideName }), cmd: '' },
+          { autoHideMs: 1800 },
         );
       } else {
         showToast({ ok: false, text: t('toastDiffFailed', { err: res.error || t('unknownErr') }), cmd: res.command || '' });
+      }
+    } catch (err) {
+      showToast({ ok: false, text: t('toastCallErr', { err: err?.message || err }), cmd: '' });
+    }
+  }
+
+  async function triggerOpenAllDiff() {
+    const ide = state.selectedIde || 'vscode';
+    const scopeInfo = getActiveScopeInfo();
+    const convId = activeConvId();
+    const turnNum = scopeInfo.scope === 'turn'
+      ? (state.data?.turnView?.selectedTurn?.turnNumber || state.selectedTurn || null)
+      : null;
+    try {
+      const res = await apiPost('/api/open-all-diff', {
+        ide,
+        workspace: state.workspace,
+        anchor: state.anchorWorkspace || state.clientWorkspace || '',
+        scope: scopeInfo.scope,
+        ...(convId ? { conversationId: convId } : {}),
+        ...(turnNum ? { turnNumber: turnNum } : {}),
+        hideNoise: scopeInfo.scope === 'git' ? Boolean(state.hideNoise && scopeInfo.hiddenNoiseCount > 0) : false,
+      });
+      if (res.ok) {
+        const msg = res.skippedCount > 0
+          ? t('toastAllDiffOpenedSkipped', { ide: res.ideName, count: res.fileCount, skipped: res.skippedCount })
+          : t('toastAllDiffOpened', { ide: res.ideName, count: res.fileCount });
+        showToast({ ok: true, text: msg, cmd: '' }, { autoHideMs: 2200 });
+      } else {
+        showToast({ ok: false, text: t('toastAllDiffFailed', { err: res.error || t('unknownErr') }), cmd: res.command || '' });
       }
     } catch (err) {
       showToast({ ok: false, text: t('toastCallErr', { err: err?.message || err }), cmd: '' });
@@ -727,8 +784,8 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     if (window.sidecar?.ui?.toggleAuxPane) {
       window.sidecar.ui.toggleAuxPane({ tabType: 'fileView', uri: pathToFileUri(absPath) });
       showToast(
-        { ok: true, text: t('toastAgyPreviewOk'), cmd: absPath },
-        { autoHideMs: 3000 },
+        { ok: true, text: t('toastAgyPreviewOk'), cmd: '' },
+        { autoHideMs: 1800 },
       );
     } else {
       showToast(
@@ -1390,7 +1447,14 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         const rowKey = `diff:${f.absPath}:${hunkIdx}:${lineIdx}`;
         const isCommenting = state.commentTarget && state.commentTarget.rowKey === rowKey;
         const codeHtml = l.html !== undefined ? l.html : esc(l.text);
-        return `${dividerHtml}<div class="diff-line ${l.type}" ${f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${targetLine}" data-jump-label="${esc(lineLabel)}"`} title="${esc(f.isDeleted ? t('deletedFileTip') : t('clickJumpLine', { line: targetLine }))}">
+        const delOpensDiff = l.type === 'del' && Boolean(selectedIdeObj?.supportsNativeDiff);
+        const lineClickAttr = delOpensDiff
+          ? `data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}"`
+          : (f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${targetLine}" data-jump-label="${esc(lineLabel)}"`);
+        const lineTip = delOpensDiff
+          ? t('clickDelDiffTip', { ide: selectedIdeObj.shortName || selectedIdeObj.name })
+          : (f.isDeleted ? t('deletedFileTip') : t('clickJumpLine', { line: targetLine }));
+        return `${dividerHtml}<div class="diff-line ${l.type}" ${lineClickAttr} title="${esc(lineTip)}">
           <span class="diff-gutter">
             <button class="gutter-comment" data-comment-row="${esc(rowKey)}" data-comment-file="${esc(f.absPath)}" data-comment-rel="${esc(f.path)}" data-comment-line="${targetLine}" data-comment-label="${esc(lineLabel)}" data-comment-code="${esc(l.text)}" title="${esc(t('addLineCommentTip'))}">+</button>
             <span class="ln">${l.newLine ?? ''}</span>
@@ -1453,20 +1517,108 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     </div>`;
   }
 
+  function syncStickyDock({ fromScroll = false } = {}) {
+    const shell = document.querySelector('.shell');
+    const dock = document.getElementById('chrome-dock');
+    const spacer = document.getElementById('chrome-spacer');
+    if (!shell || !dock || !spacer) return;
+
+    const lockedOpen = Boolean(state.showSettings || state.showWsEditor || state.rewindConfirm);
+    const y = window.scrollY || 0;
+    const isDocked = dock.classList.contains('is-docked');
+
+    if (lockedOpen || y <= 18) {
+      clearTimeout(dockHideTimer);
+      dock.classList.remove('is-docked', 'is-revealed');
+      shell.classList.remove('has-dock');
+      spacer.style.height = '';
+      dockLastScrollY = y;
+      return;
+    }
+
+    if (!isDocked && y > 48) {
+      const h = dock.offsetHeight;
+      if (h > 0) spacer.style.height = `${h}px`;
+      dock.classList.add('is-docked');
+      dock.classList.remove('is-revealed');
+      shell.classList.add('has-dock');
+      dockLastScrollY = y;
+      return;
+    }
+
+    if (fromScroll && isDocked && dock.classList.contains('is-revealed') && !dockFocused && !imeComposing) {
+      if (Math.abs(y - dockLastScrollY) > 18) {
+        clearTimeout(dockHideTimer);
+        dock.classList.remove('is-revealed');
+      }
+    }
+    dockLastScrollY = y;
+  }
+
+  function revealStickyDock() {
+    const dock = document.getElementById('chrome-dock');
+    if (!dock || !dock.classList.contains('is-docked')) return;
+    clearTimeout(dockHideTimer);
+    dockLastScrollY = window.scrollY || 0;
+    dock.classList.add('is-revealed');
+  }
+
+  function scheduleHideStickyDock(delayMs = 240) {
+    clearTimeout(dockHideTimer);
+    dockHideTimer = setTimeout(() => {
+      const dock = document.getElementById('chrome-dock');
+      if (!dock || !dock.classList.contains('is-docked')) return;
+      if (dockHovered || dockFocused || imeComposing || state.showSettings || state.showWsEditor || state.rewindConfirm) return;
+      dock.classList.remove('is-revealed');
+    }, delayMs);
+  }
+
   function ensureShellMounted() {
     const rootEl = document.getElementById('root');
     if (!rootEl) return null;
     if (!mounted) {
       rootEl.innerHTML = `<div class="shell">
-        <div id="chrome-host"></div>
-        <div class="filter-bar">
-          <input class="filter-input" id="filter-input" placeholder="${esc(t('filterPlaceholder'))}" />
-          <div id="filter-chips-host" style="display:flex;align-items:center;gap:5px;flex-shrink:0"></div>
+        <div class="chrome-spacer" id="chrome-spacer"></div>
+        <div class="chrome-dock" id="chrome-dock">
+          <div class="dock-peek" id="chrome-peek-host" role="button" tabindex="0" title="${esc(t('dockPeekTitle'))}"></div>
+          <div class="dock-body">
+            <div id="chrome-host"></div>
+            <div class="filter-bar">
+              <input class="filter-input" id="filter-input" placeholder="${esc(t('filterPlaceholder'))}" />
+              <div id="filter-chips-host" style="display:flex;align-items:center;gap:5px;flex-shrink:0"></div>
+            </div>
+          </div>
         </div>
         <div id="files-host"></div>
       </div>`;
       mounted = true;
       bindDelegatedEvents(rootEl);
+
+      const dock = rootEl.querySelector('#chrome-dock');
+      if (dock) {
+        dock.addEventListener('mouseenter', () => {
+          dockHovered = true;
+          revealStickyDock();
+        });
+        dock.addEventListener('mouseleave', () => {
+          dockHovered = false;
+          scheduleHideStickyDock(240);
+        });
+        dock.addEventListener('focusin', () => {
+          dockFocused = true;
+          revealStickyDock();
+        });
+        dock.addEventListener('focusout', () => {
+          setTimeout(() => {
+            dockFocused = Boolean(dock.contains(document.activeElement));
+            if (!dockFocused && !dockHovered) scheduleHideStickyDock(180);
+          }, 0);
+        });
+        dock.querySelector('#chrome-peek-host')?.addEventListener('click', () => {
+          revealStickyDock();
+        });
+      }
+      window.addEventListener('scroll', () => syncStickyDock({ fromScroll: true }), { passive: true });
     }
     return rootEl;
   }
@@ -1539,13 +1691,19 @@ import { createTranslator, resolveUiLang } from './i18n.js';
             ? `<button class="outline-link ${isOutlineOpen ? 'active' : ''}" data-toggle-outline="${esc(f.path)}" title="${esc(t('outlineBtnTitle', { n: f.methods.length }))}"><span class="outline-fn">ƒ</span>${f.methods.length}</button>`
             : '';
 
+          const quickDiffBtnHtml = selectedIdeObj?.supportsNativeDiff
+            ? `<button class="quick-diff-btn" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}" title="${esc(f.isDeleted ? t('ideDiffDeletedTitle', { ide: selectedIdeObj.name }) : t('ideDiffBtnTitle', { ide: selectedIdeObj.name }))}">Diff</button>`
+            : '';
+
           const restRightHtml = f.isDeleted
             ? `<span class="muted-badge">${esc(t('deletedBadge'))}</span>
-               <div class="file-stats">${f.removed ? `<span class="del">-${f.removed}</span>` : ''}</div>`
+               <div class="file-stats">${f.removed ? `<span class="del">-${f.removed}</span>` : ''}</div>
+               ${quickDiffBtnHtml}`
             : `<div class="file-stats">
                  ${f.added ? `<span class="add">+${f.added}</span>` : ''}
                  ${f.removed ? `<span class="del">-${f.removed}</span>` : ''}
                </div>
+               ${quickDiffBtnHtml}
                <button class="quick-jump-icon" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" data-jump-label="${esc(name)}:L${f.firstChangedLine}" title="${esc(t('openInIdeTitle', { ide: selectedIdeObj?.name || 'IDE' }))}">↗</button>`;
 
           const statusStr = String(f.status || 'M').trim();
@@ -1588,7 +1746,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
               </div>`
             : '';
 
-          return `<div class="file-card ${f.isDeleted ? 'is-deleted' : ''} ${hasBody || isRewindConfirming ? '' : 'is-collapsed'} ${isOutlineOpen ? 'has-outline-open' : ''}">
+          return `<div class="file-card file-${badge.cls} ${f.isDeleted ? 'is-deleted' : ''} ${hasBody || isRewindConfirming ? '' : 'is-collapsed'} ${isOutlineOpen ? 'has-outline-open' : ''}">
             <div class="file-head" data-toggle-file="${esc(f.path)}" title="${esc(t('fileHeadTitle', { path: f.path }))}">
               <div class="file-title-group">
                 <span class="chevron">${isOpen ? '▾' : '▸'}</span>
@@ -1624,16 +1782,28 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       ? `<button class="undo-pill" data-undo-rewind="${esc(lastUndo.undoId)}" title="${esc(t('undoPillTitle', { label: lastUndo.label }))}">${esc(t('undoPill'))}</button>`
       : '';
 
+    const allFilesExpanded = files.length > 0 && files.every((f) => isFileExpanded(scopeInfo.scope, f));
+    const toggleAllBtnHtml = files.length > 1
+      ? `<button class="summary-pill-btn" id="btn-toggle-all-files" title="${esc(allFilesExpanded ? t('collapseAllTitle') : t('expandAllTitle'))}">${esc(allFilesExpanded ? t('collapseAllBtn') : t('expandAllBtn'))}</button>`
+      : '';
+    const openAllDiffBtnHtml = files.length > 0 && selectedIdeObj?.installed
+      ? `<button class="summary-pill-btn primary" id="btn-open-all-diff" title="${esc(t('openAllDiffTitle', { ide: selectedIdeObj.name }))}">${esc(t('openAllDiffBtn', { ide: selectedIdeObj.shortName || selectedIdeObj.name }))}</button>`
+      : '';
+
     filesHost.innerHTML = `
       ${largeBanner}
       <div class="summary-bar" style="margin-bottom:8px">
-        <span>${esc(t('summaryFiles', { shown: files.length, totalPart: files.length !== scopeInfo.allFiles.length ? ` / ${scopeInfo.allFiles.length}` : '' }))}</span>
-        <span class="summary-right">
-          ${undoPillHtml}
+        <span class="summary-left">
+          <span>${esc(t('summaryFiles', { shown: files.length, totalPart: files.length !== scopeInfo.allFiles.length ? ` / ${scopeInfo.allFiles.length}` : '' }))}</span>
           <span class="add">+${shownAdded}</span> <span class="del">-${shownRemoved}</span>
         </span>
+        <span class="summary-right">
+          ${undoPillHtml}
+          ${toggleAllBtnHtml}
+          ${openAllDiffBtnHtml}
+        </span>
       </div>
-      <div style="display:flex;flex-direction:column;gap:8px">${filesHtml}</div>
+      <div class="files-list">${filesHtml}</div>
     `;
 
     restoreHorizontalScrolls(filesHost, hScrolls);
@@ -1658,10 +1828,14 @@ import { createTranslator, resolveUiLang } from './i18n.js';
     const selectedDotCls = selectedIdeObj?.running ? 'running' : (selectedIdeObj?.installed ? 'installed' : '');
     const ideOptionsHtml = ides.length
       ? ides.map((ide) => {
-          const suffix = ide.running ? t('ideRunningSuffix') : (ide.installed ? '' : t('ideMissingSuffix'));
+          const suffix = ide.installed ? '' : t('ideMissingSuffix');
           return `<option value="${esc(ide.id)}" ${state.selectedIde === ide.id ? 'selected' : ''} ${ide.installed ? '' : 'disabled'}>${esc(ide.shortName || ide.name)}${esc(suffix)}</option>`;
         }).join('')
       : `<option value="">${esc(t('detectingIdes'))}</option>`;
+    const openedHere = Boolean(selectedIdeObj && state.data?.openedByIde && state.data.openedByIde === selectedIdeObj.id);
+    const idePickerTitle = selectedIdeObj
+      ? `${selectedIdeObj.name}${selectedIdeObj.running ? t('ideRunningSuffix') : ''}${openedHere ? t('ideOpenedHereSuffix') : ''}${selectedIdeObj.cliPath || selectedIdeObj.appPath ? ` · ${selectedIdeObj.cliPath || selectedIdeObj.appPath}` : ''}`
+      : t('selectIdeTitle');
 
     const turnCount = turnView?.totalFiles || 0;
     const sessionCount = sessionView?.totalFiles || 0;
@@ -1706,7 +1880,39 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       : '';
 
     const targets = state.data?.targets || [];
-    const hasMultiProjects = Boolean(state.data?.hasMultipleProjects);
+    const projectGroups = state.data?.projectGroups || [];
+    const hasProjectTabs = projectGroups.length > 1;
+    const activeProjectGroupId = state.data?.activeProjectGroupId || projectGroups[0]?.id || '';
+    const activeProjectGroup = projectGroups.find((g) => g.id === activeProjectGroupId) || projectGroups[0] || null;
+    const scopedTargets = hasProjectTabs && activeProjectGroup
+      ? targets.filter((tgt) => tgt.projectGroupId === activeProjectGroup.id)
+      : targets;
+    const visibleTargets = scopedTargets.length > 0 ? scopedTargets : targets;
+    const showRepoInTarget = !hasProjectTabs
+      ? Boolean(state.data?.hasMultipleProjects)
+      : Boolean(activeProjectGroup?.isOther);
+
+    const projectTabsHtml = hasProjectTabs
+      ? `<div class="project-tabs" role="tablist" aria-label="${esc(t('projectTabsAria'))}">
+          ${projectGroups.map((g) => {
+            const isActive = g.id === activeProjectGroup?.id;
+            const label = g.isOther ? t('projectOther') : g.name;
+            const count = scopeInfo.scope === 'git'
+              ? (g.dirtyCount || 0)
+              : (g.sessionCount || g.dirtyCount || 0);
+            const titleText = g.isOther
+              ? t('projectOtherTitle', {
+                  list: (g.targets || []).map((p) => p.split(/[\\/]/).filter(Boolean).pop() || p).join(', '),
+                })
+              : t('projectGroupTitle', { name: g.name, path: g.rootPath });
+            return `<button class="project-tab ${isActive ? 'active' : ''} ${g.isOther ? 'is-other' : ''}" role="tab" aria-selected="${isActive ? 'true' : 'false'}" data-project-group="${esc(g.id)}" title="${esc(titleText)}">
+              <span class="project-tab-name">${esc(label)}</span>
+              ${count > 0 ? `<span class="project-tab-count">${count}</span>` : ''}
+            </button>`;
+          }).join('')}
+        </div>`
+      : '';
+
     const formatTargetOption = (tgt) => {
       const count = scopeInfo.scope === 'git'
         ? (tgt.dirtyCount || 0)
@@ -1714,24 +1920,31 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       const countSuffix = count > 0 ? ` (${count})` : '';
       if (tgt.kind === 'worktree') {
         const branchPart = tgt.branch && tgt.branch !== tgt.worktreeName ? ` · ${tgt.branch}` : '';
-        const repoSuffix = hasMultiProjects ? ` · ${tgt.repoName}` : '';
+        const repoSuffix = showRepoInTarget ? ` · ${tgt.repoName}` : '';
         return `⎇ ${tgt.worktreeName}${branchPart}${repoSuffix}${countSuffix}`;
+      }
+      if (!showRepoInTarget && hasProjectTabs) {
+        return `${tgt.branch || tgt.repoName}${countSuffix}`;
       }
       const branchPart = tgt.branch ? ` · ${tgt.branch}` : '';
       return `${tgt.repoName}${branchPart}${countSuffix}`;
     };
-    const targetPillHtml = targets.length > 1
+    const singleTargetLabel = hasProjectTabs && !activeProjectGroup?.isOther
+      ? (diff?.branch || visibleTargets[0]?.worktreeName || repoName)
+      : `${repoName}${diff?.branch ? ` · ${diff.branch}` : ''}`;
+    const targetPillHtml = visibleTargets.length > 1
       ? `<div class="target-picker" title="${esc(t('selectTargetTitle', { path: state.workspace }))}">
           <select class="target-select" id="sel-target" aria-label="${esc(t('selectTargetAria'))}">
-            ${targets.map((tgt) => `<option value="${esc(tgt.root)}" ${tgt.root === state.workspace ? 'selected' : ''}>${esc(formatTargetOption(tgt))}</option>`).join('')}
+            ${visibleTargets.map((tgt) => `<option value="${esc(tgt.root)}" ${tgt.root === state.workspace ? 'selected' : ''}>${esc(formatTargetOption(tgt))}</option>`).join('')}
           </select>
         </div>`
-      : `<span class="branch-pill" title="${esc(state.workspace)}">${esc(repoName)}${diff?.branch ? ` · ${esc(diff.branch)}` : ''}</span>`;
+      : `<span class="branch-pill" title="${esc(state.workspace)}">${esc(singleTargetLabel)}</span>`;
 
     chromeHost.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px">
+      ${projectTabsHtml}
       <div class="topbar">
         <div class="topbar-left">
-          <div class="ide-picker" title="${esc(selectedIdeObj ? `${selectedIdeObj.name} · ${selectedIdeObj.cliPath || selectedIdeObj.appPath || ''}` : t('selectIdeTitle'))}">
+          <div class="ide-picker" title="${esc(idePickerTitle)}">
             <span class="status-dot ${selectedDotCls}"></span>
             <select class="ide-select" id="sel-ide" aria-label="${esc(t('selectIdeAria'))}">${ideOptionsHtml}</select>
           </div>
@@ -1774,10 +1987,30 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       ${state.showSettings ? renderSettingsPanel() : ''}
     </div>`;
 
+    const peekHost = document.getElementById('chrome-peek-host');
+    if (peekHost) {
+      const activeScopeLabel = scopeInfo.scope === 'turn'
+        ? `${t('scopeTurn')} ${turnCount}`
+        : (scopeInfo.scope === 'session' ? `${t('scopeSession')} ${sessionCount}` : `${t('scopeGit')} ${gitCount}`);
+      const peekProjLabel = hasProjectTabs && activeProjectGroup
+        ? (activeProjectGroup.isOther ? t('projectOther') : activeProjectGroup.name)
+        : repoName;
+      const peekBranch = diff?.branch ? ` · ${diff.branch}` : '';
+      peekHost.innerHTML = `<div class="dock-peek-left">
+        <span class="status-dot ${selectedDotCls}"></span>
+        <span class="dock-peek-ide">${esc(selectedIdeObj?.shortName || selectedIdeObj?.name || 'IDE')}</span>
+        <span class="dock-peek-sep">·</span>
+        <span class="dock-peek-target">${esc(peekProjLabel)}${esc(peekBranch)}</span>
+        <span class="dock-peek-scope">${esc(activeScopeLabel)}</span>
+      </div>
+      <span class="dock-peek-chevron">▾</span>`;
+    }
+
     const filterInput = document.getElementById('filter-input');
     if (filterInput && !imeComposing && filterInput.value !== state.filterQuery) {
       filterInput.value = state.filterQuery;
     }
+    syncStickyDock();
   }
 
   function render() {
@@ -1833,16 +2066,19 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       if (!target) return;
       if (target.id === 'sel-ide' && target.value) {
         selectIde(target.value);
+        target.blur?.();
       } else if (target.id === 'sel-target' && target.value) {
         state.commentTarget = null;
         state.rewindConfirm = null;
         loadDiff({ targetOverride: target.value, force: true });
+        target.blur?.();
       } else if (target.id === 'sel-turn') {
         state.selectedTurn = Number(target.value) || null;
         state.commentTarget = null;
         state.rewindConfirm = null;
         state.etag = '';
         loadDiff({ force: true });
+        target.blur?.();
       }
     });
 
@@ -1872,7 +2108,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       const target = e.target;
       if (!(target instanceof Element)) return;
 
-      const btn = target.closest('button, [role="switch"], [data-toggle-file], [data-jump-file]');
+      const btn = target.closest('button, [role="switch"], [data-toggle-file], [data-ide-diff-rel], [data-jump-file]');
       if (!btn) return;
 
       if (btn.id === 'btn-refresh') {
@@ -1892,7 +2128,10 @@ import { createTranslator, resolveUiLang } from './i18n.js';
       if (btn.id === 'btn-toggle-ws') {
         state.showWsEditor = !state.showWsEditor;
         renderChrome();
-        if (state.showWsEditor) document.getElementById('ws-input')?.focus();
+        if (state.showWsEditor) {
+          window.scrollTo({ top: 0 });
+          document.getElementById('ws-input')?.focus();
+        }
         return;
       }
       if (btn.id === 'btn-toggle-settings') {
@@ -1901,6 +2140,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
           state.settingsDraft = null;
           render();
         } else {
+          window.scrollTo({ top: 0 });
           openSettingsDrawer();
         }
         return;
@@ -2063,6 +2303,25 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         return;
       }
 
+      const projectGroupId = btn.getAttribute('data-project-group');
+      if (projectGroupId) {
+        const groups = state.data?.projectGroups || [];
+        const group = groups.find((g) => g.id === projectGroupId);
+        if (group) {
+          const remembered = state.lastTargetByGroup.get(projectGroupId);
+          const groupTargets = Array.isArray(group.targets) ? group.targets : [];
+          const nextTarget = (remembered && groupTargets.includes(remembered))
+            ? remembered
+            : (group.defaultTarget || groupTargets[0] || '');
+          if (nextTarget && nextTarget !== state.workspace) {
+            state.commentTarget = null;
+            state.rewindConfirm = null;
+            loadDiff({ targetOverride: nextTarget, force: true });
+          }
+        }
+        return;
+      }
+
       const scopeAttr = btn.getAttribute('data-scope');
       if (scopeAttr) {
         state.scope = scopeAttr;
@@ -2210,8 +2469,51 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         return;
       }
 
+      if (btn.id === 'btn-toggle-all-files' && renderCtx.scopeInfo) {
+        const scope = renderCtx.scopeInfo.scope;
+        const list = [...renderCtx.fileByPath.values()];
+        const allOpen = list.length > 0 && list.every((f) => isFileExpanded(scope, f));
+        if (allOpen) {
+          for (const f of list) {
+            const k = cardKey(scope, f.path);
+            state.expandedByUser.delete(k);
+            state.collapsedByUser.add(k);
+          }
+          state.commentTarget = null;
+          renderFiles();
+        } else {
+          const toFetch = [];
+          for (const f of list) {
+            const k = cardKey(scope, f.path);
+            state.collapsedByUser.delete(k);
+            state.expandedByUser.add(k);
+            if (!getCachedDiff(scope, f)) toFetch.push(f);
+          }
+          renderFiles();
+          if (toFetch.length > 0) {
+            const reqGen = cacheGen;
+            let cursor = 0;
+            const runWorker = async () => {
+              while (cursor < toFetch.length && reqGen === cacheGen) {
+                const item = toFetch[cursor++];
+                await fetchSingleFileDiff(scope, item.path, { full: false, oldPath: item.oldPath || '' });
+              }
+            };
+            const workers = Math.min(4, toFetch.length);
+            for (let i = 0; i < workers; i++) runWorker();
+          }
+        }
+        return;
+      }
+
+      if (btn.id === 'btn-open-all-diff') {
+        triggerOpenAllDiff();
+        return;
+      }
+
       const ideDiffRel = btn.getAttribute('data-ide-diff-rel');
       if (ideDiffRel) {
+        if (btn.classList.contains('diff-line') && hasActiveSelection()) return;
         e.stopPropagation();
         triggerIdeDiff(ideDiffRel, btn.getAttribute('data-ide-diff-old') || '');
         return;
@@ -2256,6 +2558,7 @@ import { createTranslator, resolveUiLang } from './i18n.js';
         state.extraClientWorkspaces = nextExtras;
         state.anchorWorkspace = nextWs;
         state.manualTargetByConv.clear();
+        state.lastTargetByGroup.clear();
         state.selectedTurn = null;
         state.rewindConfirm = null;
         state.etag = '';

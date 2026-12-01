@@ -15,9 +15,10 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { promisify } from 'node:util';
+import { isGeneratedPath, parseStatusMapZ } from './diff-engine.mjs';
 import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.mjs';
-import { getAllDataDirs, resolveDataDir } from './prefs-store.mjs';
-import { parseConversationTurns } from './transcript-tracker.mjs';
+import { getAllDataDirs, loadAgentEditsState, resolveDataDir } from './prefs-store.mjs';
+import { getConversationEditedPaths, parseConversationTurns } from './transcript-tracker.mjs';
 import { isDirectMemberOfRoot } from './worktree-discovery.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -416,10 +417,10 @@ function findEarliestCheckpointForTurn(
   return earliest;
 }
 
-export function getRewindInfo(conversationId, workspaceRoot, turnsMeta = []) {
+export function getRewindInfo(conversationId, workspaceRoot, turnsMeta = [], { fallbackCwd = '' } = {}) {
   const rootCanon = workspaceRoot ? canonicalizePath(workspaceRoot) : '';
   const { entries, updatedAt } = loadRewindIndex();
-  const parsed = conversationId ? parseConversationTurns(conversationId) : { found: false, turns: [] };
+  const parsed = conversationId ? parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || rootCanon }) : { found: false, turns: [] };
   const records = loadUndoRecords();
 
   const cutoff = Date.now() - 15 * 60 * 1000;
@@ -560,7 +561,10 @@ function applyReversePatchOps(absPath, ops) {
     }
   }
 
-  if (ops.length === 1 && firstOp.tool === 'write_file' && !firstOp.overwrite && !firstOp.append) {
+  const isCreateOp = (op) => op.tool === 'write_file' || op.tool === 'apply_edits_create';
+  const isEditOp = (op) => op.tool === 'edit_file' || op.tool === 'apply_edits_hunk';
+
+  if (ops.length === 1 && isCreateOp(firstOp) && !firstOp.overwrite && !firstOp.append) {
     if (!firstOp.resolved) {
       return { ok: false, reason: '写入操作尚未确认成功，为防误删已跳过' };
     }
@@ -583,8 +587,11 @@ function applyReversePatchOps(absPath, ops) {
 
   for (let i = ops.length - 1; i >= 0; i--) {
     const op = ops[i];
-    if (op.tool !== 'edit_file') {
+    if (!isEditOp(op)) {
       return { ok: false, reason: '包含整文件重写操作且无 PreToolUse 快照，无法反向补丁还原' };
+    }
+    if (op.replaceAll) {
+      return { ok: false, reason: '包含全局替换（replaceAll）操作且无 PreToolUse 快照，为避免误替换已跳过' };
     }
     const repRaw = String(op.replacement ?? '');
     const tgtRaw = String(op.target ?? '');
@@ -720,6 +727,7 @@ export async function rewindChanges({
   conversationId = '',
   turnNumber = null,
   relPath = '',
+  fallbackCwd = '',
 }) {
   if (!ALLOWED_SCOPES.has(scope)) {
     return { ok: false, error: `不支持的回滚视图: ${scope}` };
@@ -742,7 +750,7 @@ export async function rewindChanges({
       if (!conversationId) {
         return { ok: false, error: '当前环境无会话 ID，无法按轮次回滚' };
       }
-      const parsed = parseConversationTurns(conversationId);
+      const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || rootCanon });
       const scopedTurns = (parsed.turns || [])
         .map((t) => ({
           ...t,
@@ -797,6 +805,13 @@ export async function rewindChanges({
         }
 
         const fileOps = opsByAbs.get(absPath) || [];
+        const hasUnconfirmedBatchOp = fileOps.some(
+          (o) => (o.tool === 'apply_edits_create' || o.tool === 'apply_edits_hunk') && (!o.resolved || o.uncertain),
+        );
+        if (hasUnconfirmedBatchOp) {
+          skipped.push({ path: checked.relPath, reason: '批量编辑尚未确认该文件的落盘状态（或回滚不完整），为防误改已跳过' });
+          continue;
+        }
         const callIds = new Set(fileOps.map((o) => o.callId).filter(Boolean));
         const ckpt = findEarliestCheckpointForTurn(convEntries, {
           conversationId,
@@ -829,6 +844,10 @@ export async function rewindChanges({
             });
           }
         } else {
+          if (fileOps.some((o) => o.cwdGuessed)) {
+            skipped.push({ path: checked.relPath, reason: '缺少会话原始工作区记录且无 PreToolUse 精确快照，为防误改其他工作树已跳过' });
+            continue;
+          }
           const rev = applyReversePatchOps(checked.absPath, fileOps);
           if (!rev.ok) {
             skipped.push({ path: checked.relPath, reason: rev.reason || '无法安全还原' });
@@ -1002,6 +1021,7 @@ export async function rewindChanges({
     saveUndoRecord({
       undoId,
       ts: Date.now(),
+      conversationId: conversationId || '',
       workspace: rootCanon,
       label,
       consumed: false,
@@ -1132,4 +1152,678 @@ export async function undoRewind({ workspace, undoId }) {
       summary: `已撤销回滚，恢复 ${restoredFiles.length + deletedFiles.length} 个文件${failedFiles.length ? `（${failedFiles.length} 个失败）` : ''}`,
     };
   });
+}
+
+const MAX_EXTERNAL_DIFF_BYTES = 5 * 1024 * 1024;
+const MAX_BATCH_DIFF_FILES = 80;
+
+function isCreateOpKind(op) {
+  return op?.tool === 'write_file' || op?.tool === 'apply_edits_create';
+}
+
+function isEditOpKind(op) {
+  return op?.tool === 'edit_file' || op?.tool === 'apply_edits_hunk';
+}
+
+function normalizeForLineEnding(str, useCrlf) {
+  const s = String(str ?? '');
+  return useCrlf ? s.replace(/\r?\n/g, '\r\n') : s.replace(/\r\n/g, '\n');
+}
+
+function findBestTargetIndex(text, tgtNorm, startLine = 0) {
+  const firstIdx = text.indexOf(tgtNorm);
+  if (firstIdx < 0) return -1;
+  const secondIdx = text.indexOf(tgtNorm, firstIdx + 1);
+  if (secondIdx < 0 || !startLine || startLine <= 1) return firstIdx;
+
+  // Disambiguate repeated targets using 1-based line proximity when available
+  let bestIdx = firstIdx;
+  let bestDist = Infinity;
+  let pos = firstIdx;
+  while (pos >= 0) {
+    let lineNum = 1;
+    for (let i = 0; i < pos; i++) {
+      if (text.charCodeAt(i) === 10) lineNum++;
+    }
+    const dist = Math.abs(lineNum - startLine);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = pos;
+    }
+    pos = text.indexOf(tgtNorm, pos + 1);
+  }
+  return bestIdx;
+}
+
+/**
+ * Forward-applies an ordered list of transcript edit operations onto `initialText`
+ * to reconstruct the exact post-turn text state for historical turn diff viewing.
+ */
+export function applyForwardOpsToText(initialText, ops = [], initialExisted = true) {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    return { ok: true, existed: initialExisted, text: String(initialText ?? '') };
+  }
+  if (ops.some((op) => op.targetTruncated || op.replacementTruncated || op.contentTruncated)) {
+    return { ok: false };
+  }
+
+  let existed = Boolean(initialExisted);
+  let text = existed ? String(initialText ?? '') : '';
+
+  for (const op of ops) {
+    if (isCreateOpKind(op)) {
+      const content = String(op.content ?? '');
+      if (op.append && existed) {
+        text += content;
+      } else {
+        text = content;
+        existed = true;
+      }
+      continue;
+    }
+    if (!isEditOpKind(op) || !existed) {
+      return { ok: false };
+    }
+    const useCrlf = text.includes('\r\n');
+    const tgtNorm = normalizeForLineEnding(op.target, useCrlf);
+    const repNorm = normalizeForLineEnding(op.replacement, useCrlf);
+    if (!tgtNorm) {
+      return { ok: false };
+    }
+    if (op.replaceAll) {
+      if (!text.includes(tgtNorm)) return { ok: false };
+      text = text.split(tgtNorm).join(repNorm);
+    } else {
+      const idx = findBestTargetIndex(text, tgtNorm, Number(op.startLineHint || op.startLine) || 0);
+      if (idx < 0) return { ok: false };
+      text = text.slice(0, idx) + repNorm + text.slice(idx + tgtNorm.length);
+    }
+  }
+
+  return { ok: true, existed, text };
+}
+
+function reversePatchTextOps(initialText, ops = []) {
+  if (!Array.isArray(ops) || ops.length === 0) {
+    return { ok: true, existed: true, text: String(initialText ?? '') };
+  }
+  if (ops.some((op) => op.targetTruncated || op.replacementTruncated || op.contentTruncated)) {
+    return { ok: false };
+  }
+
+  const firstOp = ops[0];
+  if (ops.length === 1 && isCreateOpKind(firstOp) && !firstOp.overwrite && !firstOp.append) {
+    const normCur = String(initialText ?? '').replace(/\r\n/g, '\n');
+    const normWritten = String(firstOp.content ?? '').replace(/\r\n/g, '\n');
+    if (normCur !== normWritten) return { ok: false };
+    return { ok: true, existed: false, text: '' };
+  }
+
+  let text = String(initialText ?? '');
+  const useCrlf = text.includes('\r\n');
+
+  for (let i = ops.length - 1; i >= 0; i--) {
+    const op = ops[i];
+    if (!isEditOpKind(op) || op.replaceAll) return { ok: false };
+    const repNorm = normalizeForLineEnding(op.replacement, useCrlf);
+    const tgtNorm = normalizeForLineEnding(op.target, useCrlf);
+    if (!repNorm) return { ok: false };
+    const firstIdx = text.indexOf(repNorm);
+    if (firstIdx < 0) return { ok: false };
+    const secondIdx = text.indexOf(repNorm, firstIdx + 1);
+    if (secondIdx >= 0) return { ok: false };
+    text = text.slice(0, firstIdx) + tgtNorm + text.slice(firstIdx + repNorm.length);
+  }
+
+  return { ok: true, existed: true, text };
+}
+
+function synthesizeOpsBeforeAfter(ops = []) {
+  const beforeParts = [];
+  const afterParts = [];
+  let hasBefore = false;
+  let hasAfter = false;
+
+  for (const op of ops) {
+    if (isCreateOpKind(op)) {
+      const content = String(op.content ?? '');
+      if (op.overwrite || op.append) {
+        beforeParts.push('// (previous file content unavailable without snapshot)');
+        hasBefore = true;
+      }
+      afterParts.push(content);
+      hasAfter = true;
+    } else if (isEditOpKind(op)) {
+      beforeParts.push(String(op.target ?? ''));
+      afterParts.push(String(op.replacement ?? ''));
+      hasBefore = true;
+      hasAfter = true;
+    }
+  }
+
+  return {
+    beforeExisted: hasBefore,
+    beforeBuf: hasBefore ? Buffer.from(beforeParts.join('\n\n// ---\n\n'), 'utf-8') : Buffer.alloc(0),
+    afterExisted: hasAfter,
+    afterBuf: hasAfter ? Buffer.from(afterParts.join('\n\n// ---\n\n'), 'utf-8') : Buffer.alloc(0),
+  };
+}
+
+function readLiveDiskBuffer(absPath) {
+  try {
+    if (!existsSync(absPath)) return { ok: true, existed: false, buf: Buffer.alloc(0) };
+    const st = statSync(absPath);
+    if (st.isDirectory()) return { ok: false, error: '目标路径是目录，无法打开文件对比' };
+    if (!st.isFile()) return { ok: false, error: '目标不是普通文件' };
+    if (st.size > MAX_EXTERNAL_DIFF_BYTES) {
+      return { ok: false, error: '文件超过 5 MB 对比上限' };
+    }
+    return { ok: true, existed: true, buf: readFileSync(absPath) };
+  } catch (err) {
+    return { ok: false, error: err?.message || '读取文件失败' };
+  }
+}
+
+async function readHeadCandidatesBuffer(gitRoot, relCandidates = []) {
+  if (!gitRoot) return { existed: false, buf: Buffer.alloc(0) };
+  for (const gitRel of relCandidates) {
+    if (!gitRel) continue;
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['--literal-pathspecs', '-c', 'core.quotepath=false', 'show', `HEAD:${gitRel}`],
+        {
+          cwd: gitRoot,
+          encoding: 'buffer',
+          maxBuffer: 10 * 1024 * 1024,
+          timeout: 5000,
+        },
+      );
+      return { existed: true, buf: stdout };
+    } catch {
+      // try next candidate
+    }
+  }
+  return { existed: false, buf: Buffer.alloc(0) };
+}
+
+function readCheckpointState(ckpt) {
+  if (!ckpt) return null;
+  if (!ckpt.existed) return { existed: false, buf: Buffer.alloc(0) };
+  const buf = readBlobVerified(ckpt.blobHash);
+  if (!buf) return null;
+  return { existed: true, buf };
+}
+
+/**
+ * Resolves exact scope-aware `(before, after)` file buffers for external IDE diff viewing.
+ * - `git`: `HEAD` vs live working-tree file.
+ * - `turn`: exact before/after state of the selected turn (using PreToolUse snapshots + forward/reverse op reconstruction)
+ *   so inspecting Turn 1 NEVER shows unrelated changes from Turn 2+ or HEAD.
+ * - `session`: earliest session PreToolUse snapshot (or HEAD / reverse-patched session ops) vs live file.
+ */
+export async function resolveScopedFileBeforeAfter({
+  workspace,
+  relPath,
+  oldPath = '',
+  scope = 'git',
+  conversationId = '',
+  turnNumber = null,
+  fallbackCwd = '',
+}) {
+  if (!workspace || typeof workspace !== 'string' || !relPath || typeof relPath !== 'string') {
+    return { ok: false, error: '缺少 workspace 或 relPath 参数' };
+  }
+  const wsCanon = canonicalizePath(workspace);
+  if (!existsSync(wsCanon)) {
+    return { ok: false, error: `工作区不存在: ${workspace}` };
+  }
+
+  const gitRoot = await resolveGitTopLevel(wsCanon);
+  const baseRoot = gitRoot || wsCanon;
+  const checked = resolvePathInsideRoot(baseRoot, relPath, { allowMissing: true });
+  if (!checked.ok) {
+    return { ok: false, error: checked.error };
+  }
+  const safeRel = checked.relPath;
+  const absPath = checked.absPath;
+
+  const disk = readLiveDiskBuffer(absPath);
+  if (!disk.ok) {
+    return { ok: false, error: `${disk.error}: ${safeRel}` };
+  }
+
+  const headCandidates = [safeRel];
+  if (oldPath && typeof oldPath === 'string' && oldPath !== safeRel) {
+    const checkedOld = resolvePathInsideRoot(baseRoot, oldPath, { allowMissing: true });
+    if (checkedOld.ok) headCandidates.push(checkedOld.relPath);
+  }
+
+  const normScope = ALLOWED_SCOPES.has(scope) ? scope : 'git';
+
+  // 1. Turn-scoped exact before/after reconstruction
+  if (normScope === 'turn' && conversationId) {
+    const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
+    if (parsed.found && parsed.turns.length > 0) {
+      const scopedTurns = parsed.turns
+        .map((t) => ({
+          ...t,
+          ops: t.ops.filter((op) => isDirectMemberOfRoot(baseRoot, op.absPath)),
+        }))
+        .filter((t) => t.ops.length > 0);
+
+      if (scopedTurns.length > 0) {
+        let turnIdx = scopedTurns.length - 1;
+        if (turnNumber) {
+          const foundIdx = scopedTurns.findIndex((t) => t.turnNumber === Number(turnNumber));
+          if (foundIdx >= 0) turnIdx = foundIdx;
+        }
+        const chosenTurn = scopedTurns[turnIdx];
+        const fileOps = chosenTurn.ops.filter((op) => op.absPath === absPath);
+
+        if (fileOps.length > 0) {
+          let laterTurnIdx = -1;
+          for (let i = turnIdx + 1; i < scopedTurns.length; i++) {
+            if (scopedTurns[i].ops.some((op) => op.absPath === absPath)) {
+              laterTurnIdx = i;
+              break;
+            }
+          }
+          const hasLaterTurnOps = laterTurnIdx >= 0;
+
+          const { entries } = loadRewindIndex();
+          const convEntries = entries.filter((e) => e.conversationId === conversationId && e.canonAbs === absPath);
+          const beforeCkpt = findEarliestCheckpointForTurn(convEntries, {
+            conversationId,
+            canonAbs: absPath,
+            firstCallId: fileOps[0]?.callId || '',
+            callIds: new Set(fileOps.map((o) => o.callId).filter(Boolean)),
+            window: computeTurnWindow(scopedTurns, turnIdx),
+          });
+          const beforeState = readCheckpointState(beforeCkpt);
+
+          let nextState = null;
+          if (hasLaterTurnOps) {
+            const nextOps = scopedTurns[laterTurnIdx].ops.filter((op) => op.absPath === absPath);
+            const nextCkpt = findEarliestCheckpointForTurn(convEntries, {
+              conversationId,
+              canonAbs: absPath,
+              firstCallId: nextOps[0]?.callId || '',
+              callIds: new Set(nextOps.map((o) => o.callId).filter(Boolean)),
+              window: computeTurnWindow(scopedTurns, laterTurnIdx),
+            });
+            nextState = readCheckpointState(nextCkpt);
+          }
+
+          if (beforeState) {
+            if (!hasLaterTurnOps) {
+              return {
+                ok: true,
+                repoRoot: baseRoot,
+                relPath: safeRel,
+                absPath,
+                beforeExisted: beforeState.existed,
+                beforeBuf: beforeState.buf,
+                afterExisted: disk.existed,
+                afterBuf: disk.buf,
+                canUseLiveRightFile: disk.existed,
+                scope: 'turn',
+                turnNumber: chosenTurn.turnNumber,
+                leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
+                rightTag: `T${chosenTurn.turnNumber}-AFTER`,
+                source: 'turn-snapshot',
+              };
+            }
+            // Historical turn with later turns touching this file -> reconstruct exact post-turn state
+            if (!beforeState.buf.includes(0)) {
+              const fwd = applyForwardOpsToText(
+                beforeState.existed ? beforeState.buf.toString('utf-8') : '',
+                fileOps,
+                beforeState.existed,
+              );
+              if (fwd.ok) {
+                return {
+                  ok: true,
+                  repoRoot: baseRoot,
+                  relPath: safeRel,
+                  absPath,
+                  beforeExisted: beforeState.existed,
+                  beforeBuf: beforeState.buf,
+                  afterExisted: fwd.existed,
+                  afterBuf: fwd.existed ? Buffer.from(fwd.text, 'utf-8') : Buffer.alloc(0),
+                  canUseLiveRightFile: false,
+                  scope: 'turn',
+                  turnNumber: chosenTurn.turnNumber,
+                  leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
+                  rightTag: `T${chosenTurn.turnNumber}-AFTER`,
+                  source: 'turn-snapshot-forward',
+                };
+              }
+            }
+            if (nextState) {
+              return {
+                ok: true,
+                repoRoot: baseRoot,
+                relPath: safeRel,
+                absPath,
+                beforeExisted: beforeState.existed,
+                beforeBuf: beforeState.buf,
+                afterExisted: nextState.existed,
+                afterBuf: nextState.buf,
+                canUseLiveRightFile: false,
+                scope: 'turn',
+                turnNumber: chosenTurn.turnNumber,
+                leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
+                rightTag: `T${chosenTurn.turnNumber}-AFTER`,
+                source: 'turn-snapshot-next',
+              };
+            }
+          }
+
+          // No usable PreToolUse snapshot: try reverse-patching from nextState or live disk file
+          const anchorAfter = hasLaterTurnOps && nextState && nextState.existed && !nextState.buf.includes(0)
+            ? { text: nextState.buf.toString('utf-8'), existed: true, canLive: false }
+            : (disk.existed && !disk.buf.includes(0)
+                ? { text: disk.buf.toString('utf-8'), existed: true, canLive: !hasLaterTurnOps }
+                : null);
+
+          if (anchorAfter) {
+            let afterText = anchorAfter.text;
+            let afterOk = true;
+            if (hasLaterTurnOps && anchorAfter.canLive === false && !nextState) {
+              // Unwind later turns in reverse from live disk
+              for (let i = scopedTurns.length - 1; i > turnIdx; i--) {
+                const opsI = scopedTurns[i].ops.filter((op) => op.absPath === absPath);
+                if (!opsI.length) continue;
+                const revLater = reversePatchTextOps(afterText, opsI);
+                if (!revLater.ok || !revLater.existed) {
+                  afterOk = false;
+                  break;
+                }
+                afterText = revLater.text;
+              }
+            }
+            if (afterOk) {
+              const revTurn = reversePatchTextOps(afterText, fileOps);
+              if (revTurn.ok) {
+                return {
+                  ok: true,
+                  repoRoot: baseRoot,
+                  relPath: safeRel,
+                  absPath,
+                  beforeExisted: revTurn.existed,
+                  beforeBuf: revTurn.existed ? Buffer.from(revTurn.text, 'utf-8') : Buffer.alloc(0),
+                  afterExisted: true,
+                  afterBuf: Buffer.from(afterText, 'utf-8'),
+                  canUseLiveRightFile: !hasLaterTurnOps && disk.existed,
+                  scope: 'turn',
+                  turnNumber: chosenTurn.turnNumber,
+                  leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
+                  rightTag: `T${chosenTurn.turnNumber}-AFTER`,
+                  source: 'turn-reverse-patch',
+                };
+              }
+            }
+          }
+
+          // Try applying turn ops onto HEAD (gives full file context when turn edited HEAD directly)
+          const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
+          if (headRes.existed && !headRes.buf.includes(0)) {
+            const fwdHead = applyForwardOpsToText(headRes.buf.toString('utf-8'), fileOps, true);
+            if (fwdHead.ok) {
+              return {
+                ok: true,
+                repoRoot: baseRoot,
+                relPath: safeRel,
+                absPath,
+                beforeExisted: true,
+                beforeBuf: headRes.buf,
+                afterExisted: fwdHead.existed,
+                afterBuf: fwdHead.existed ? Buffer.from(fwdHead.text, 'utf-8') : Buffer.alloc(0),
+                canUseLiveRightFile: false,
+                scope: 'turn',
+                turnNumber: chosenTurn.turnNumber,
+                leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
+                rightTag: `T${chosenTurn.turnNumber}-AFTER`,
+                source: 'turn-head-forward',
+              };
+            }
+          }
+
+          // Last-resort turn-scoped synthetic hunks (never mislead with unrelated later-turn Git diff)
+          const synth = synthesizeOpsBeforeAfter(fileOps);
+          return {
+            ok: true,
+            repoRoot: baseRoot,
+            relPath: safeRel,
+            absPath,
+            beforeExisted: synth.beforeExisted,
+            beforeBuf: synth.beforeBuf,
+            afterExisted: synth.afterExisted,
+            afterBuf: synth.afterBuf,
+            canUseLiveRightFile: false,
+            scope: 'turn',
+            turnNumber: chosenTurn.turnNumber,
+            leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
+            rightTag: `T${chosenTurn.turnNumber}-AFTER`,
+            source: 'turn-synthetic',
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Session-scoped before/after: earliest PreToolUse snapshot in conversation -> HEAD -> reverse-patch
+  if (normScope === 'session' && conversationId) {
+    const { entries } = loadRewindIndex();
+    const earliest = entries.find((e) => e.conversationId === conversationId && e.canonAbs === absPath);
+    const earliestState = readCheckpointState(earliest);
+    if (earliestState) {
+      return {
+        ok: true,
+        repoRoot: baseRoot,
+        relPath: safeRel,
+        absPath,
+        beforeExisted: earliestState.existed,
+        beforeBuf: earliestState.buf,
+        afterExisted: disk.existed,
+        afterBuf: disk.buf,
+        canUseLiveRightFile: disk.existed,
+        scope: 'session',
+        turnNumber: null,
+        leftTag: 'SESSION-BEFORE',
+        rightTag: 'SESSION-AFTER',
+        source: 'session-snapshot',
+      };
+    }
+
+    const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
+    const sameAsHead = headRes.existed && disk.existed && headRes.buf.equals(disk.buf);
+    if (sameAsHead && !disk.buf.includes(0)) {
+      // File was already committed during this session -> reconstruct session diff from transcript ops
+      const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
+      const allOps = [];
+      for (const t of parsed.turns || []) {
+        for (const op of t.ops || []) {
+          if (op.absPath === absPath) allOps.push(op);
+        }
+      }
+      if (allOps.length > 0) {
+        const rev = reversePatchTextOps(disk.buf.toString('utf-8'), allOps);
+        if (rev.ok) {
+          return {
+            ok: true,
+            repoRoot: baseRoot,
+            relPath: safeRel,
+            absPath,
+            beforeExisted: rev.existed,
+            beforeBuf: rev.existed ? Buffer.from(rev.text, 'utf-8') : Buffer.alloc(0),
+            afterExisted: disk.existed,
+            afterBuf: disk.buf,
+            canUseLiveRightFile: disk.existed,
+            scope: 'session',
+            turnNumber: null,
+            leftTag: 'SESSION-BEFORE',
+            rightTag: 'SESSION-AFTER',
+            source: 'session-reverse-patch',
+          };
+        }
+      }
+    }
+  }
+
+  // 3. Git working-tree diff (default & fallback): HEAD vs live working-tree file
+  const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
+  if (!disk.existed && !headRes.existed) {
+    return { ok: false, error: `文件既不在工作区也不在 HEAD 中: ${safeRel}` };
+  }
+  return {
+    ok: true,
+    repoRoot: baseRoot,
+    relPath: safeRel,
+    absPath,
+    beforeExisted: headRes.existed,
+    beforeBuf: headRes.buf,
+    afterExisted: disk.existed,
+    afterBuf: disk.buf,
+    canUseLiveRightFile: disk.existed,
+    scope: normScope,
+    turnNumber: null,
+    leftTag: headRes.existed ? 'HEAD' : 'EMPTY',
+    rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
+    source: 'git-head',
+  };
+}
+
+/**
+ * Resolves `(before, after)` file snapshots for ALL files in the active scope
+ * (`turn`, `session`, or `git`) to power multi-file / directory external IDE diff.
+ */
+export async function resolveAllScopedFilesBeforeAfter({
+  workspace,
+  scope = 'git',
+  conversationId = '',
+  turnNumber = null,
+  fallbackCwd = '',
+  hideNoise = false,
+}) {
+  if (!workspace || typeof workspace !== 'string') {
+    return { ok: false, error: '缺少 workspace 参数' };
+  }
+  const wsCanon = canonicalizePath(workspace);
+  if (!existsSync(wsCanon)) {
+    return { ok: false, error: `工作区不存在: ${workspace}` };
+  }
+
+  const gitRoot = await resolveGitTopLevel(wsCanon);
+  const baseRoot = gitRoot || wsCanon;
+  const normScope = ALLOWED_SCOPES.has(scope) ? scope : 'git';
+
+  const targets = []; // { relPath, oldPath }
+  const seenRel = new Set();
+  const addTarget = (relPath, oldPath = '') => {
+    const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
+    if (!norm || seenRel.has(norm) || isGitInternalPath(norm)) return;
+    seenRel.add(norm);
+    targets.push({ relPath: norm, oldPath: String(oldPath || '').replace(/\\/g, '/') });
+  };
+
+  let label = normScope;
+  let resolvedTurnNumber = turnNumber ? Number(turnNumber) : null;
+
+  if (normScope === 'turn' && conversationId) {
+    const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
+    const scopedTurns = (parsed.turns || [])
+      .map((t) => ({
+        ...t,
+        ops: t.ops.filter((op) => isDirectMemberOfRoot(baseRoot, op.absPath)),
+      }))
+      .filter((t) => t.ops.length > 0);
+    if (scopedTurns.length > 0) {
+      const chosenTurn = (resolvedTurnNumber
+        ? scopedTurns.find((t) => t.turnNumber === resolvedTurnNumber)
+        : null) || scopedTurns[scopedTurns.length - 1];
+      resolvedTurnNumber = chosenTurn.turnNumber;
+      label = `turn-${chosenTurn.turnNumber}`;
+      for (const op of chosenTurn.ops) {
+        const rel = relative(baseRoot, op.absPath).replace(/\\/g, '/');
+        if (isStrictSubpath(rel)) addTarget(rel);
+      }
+    }
+  } else if (normScope === 'session') {
+    if (!conversationId) {
+      return { ok: false, error: '当前视图缺少对话 ID，无法生成会话级对比' };
+    }
+    label = 'session';
+    const convInfo = getConversationEditedPaths(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
+    const agentState = loadAgentEditsState();
+    const hookEdits = Array.isArray(agentState?.editsByConversation?.[conversationId])
+      ? agentState.editsByConversation[conversationId]
+      : [];
+    for (const rawPath of [...convInfo.orderedPaths, ...hookEdits]) {
+      if (!rawPath) continue;
+      const canon = canonicalizePath(rawPath);
+      if (!isDirectMemberOfRoot(baseRoot, canon)) continue;
+      const rel = relative(baseRoot, canon).replace(/\\/g, '/');
+      if (isStrictSubpath(rel)) addTarget(rel);
+    }
+  } else if (normScope === 'git' && gitRoot) {
+    label = 'git';
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'],
+        { cwd: gitRoot, maxBuffer: 8 * 1024 * 1024, timeout: 5000 },
+      );
+      const { statusMap, renameMap } = parseStatusMapZ(stdout);
+      for (const [rel, code] of statusMap.entries()) {
+        if (!isDirectMemberOfRoot(gitRoot, join(gitRoot, rel))) continue;
+        const isDeleted = code.includes('D');
+        if (hideNoise && (isGeneratedPath(rel) || isDeleted)) continue;
+        addTarget(rel, renameMap.get(rel) || '');
+      }
+    } catch (err) {
+      return { ok: false, error: err?.message || '读取 Git 变更列表失败' };
+    }
+  }
+
+  if (targets.length === 0) {
+    return { ok: false, error: '当前视图下没有可对比的变更文件' };
+  }
+
+  const capped = targets.slice(0, MAX_BATCH_DIFF_FILES);
+  const files = [];
+  let skippedCount = Math.max(0, targets.length - capped.length);
+
+  for (const item of capped) {
+    const res = await resolveScopedFileBeforeAfter({
+      workspace: baseRoot,
+      relPath: item.relPath,
+      oldPath: item.oldPath,
+      scope: normScope,
+      conversationId,
+      turnNumber: resolvedTurnNumber,
+      fallbackCwd: fallbackCwd || wsCanon,
+    });
+    if (!res.ok) {
+      skippedCount++;
+      continue;
+    }
+    files.push(res);
+  }
+
+  if (files.length === 0) {
+    return { ok: false, error: '未能读取到可对比的变更文件（可能均为大文件或已失效）' };
+  }
+
+  return {
+    ok: true,
+    repoRoot: baseRoot,
+    scope: normScope,
+    turnNumber: resolvedTurnNumber,
+    label,
+    files,
+    totalCount: targets.length,
+    skippedCount,
+  };
 }

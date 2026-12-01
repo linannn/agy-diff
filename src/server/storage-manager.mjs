@@ -11,18 +11,124 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { getAllDataDirs, loadPrefs } from './prefs-store.mjs';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { canonicalizePath } from './path-safety.mjs';
+import { getAllDataDirs, loadPrefs, resolveFallbackDataDir } from './prefs-store.mjs';
 import { invalidateRewindCaches } from './rewind-engine.mjs';
+import { invalidateTranscriptCache } from './transcript-tracker.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DIFF_CACHE_TTL_MS = 6 * HOUR_MS;
 const UNDO_TTL_MS = 1 * HOUR_MS;
 const BLOB_GC_GRACE_MS = 120 * 1000;
+const DELETED_SESSION_GRACE_MS = 120 * 1000;
 const STALE_TMP_MS = 5 * 60 * 1000;
 const STALE_LOCK_MS = 30 * 1000;
 const MAX_CHECKPOINTS = 2000;
 const MAX_UNDO_RECORDS = 15;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isExistingDirectory(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string' || dirPath.includes('\0')) return false;
+  try {
+    return statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function discoverSessionAppDataDirs(targetDataDirs = []) {
+  const explicit = String(process.env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
+  const candidates = [];
+  if (explicit) candidates.push(explicit);
+
+  const dirsToCheck = targetDataDirs.length > 0 ? targetDataDirs : getAllDataDirs();
+  const fallbackCanon = canonicalizePath(resolveFallbackDataDir());
+  let includesSharedFallback = false;
+
+  for (const dataDir of dirsToCheck) {
+    if (canonicalizePath(dataDir) === fallbackCanon) includesSharedFallback = true;
+    const parent1 = dirname(dataDir);
+    if (basename(parent1) === 'plugin_data') {
+      candidates.push(dirname(parent1));
+    }
+    for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
+      if (basename(d) === 'sidecar_data') {
+        candidates.push(dirname(d));
+        break;
+      }
+    }
+  }
+
+  // Only restrict to explicit/derived host stores when cleaning isolated per-host data dirs, never for shared fallback cache
+  if (explicit && !includesSharedFallback) {
+    return [...new Set(candidates.filter(Boolean))];
+  }
+
+  for (const name of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
+    candidates.push(join(homedir(), '.gemini', name));
+  }
+  return [...new Set(candidates.filter(Boolean))];
+}
+
+function buildLiveSessionsSnapshot(targetDataDirs = []) {
+  const appDirs = discoverSessionAppDataDirs(targetDataDirs);
+  let foundSessionStore = false;
+  const liveIds = new Set();
+
+  for (const appDir of appDirs) {
+    const convDir = join(appDir, 'conversations');
+    if (isExistingDirectory(convDir)) {
+      let entries;
+      try {
+        entries = readdirSync(convDir);
+      } catch {
+        // Fail closed: never infer session deletion when a store directory cannot be read
+        return null;
+      }
+      foundSessionStore = true;
+      for (const name of entries) {
+        const id = name.replace(/\.(?:db(?:-wal|-shm)?|pb|json)$/i, '');
+        if (UUID_RE.test(id)) liveIds.add(id.toLowerCase());
+      }
+    }
+
+    const brainDir = join(appDir, 'brain');
+    if (isExistingDirectory(brainDir)) {
+      let entries;
+      try {
+        entries = readdirSync(brainDir);
+      } catch {
+        // Fail closed: never infer session deletion when a brain directory cannot be read
+        return null;
+      }
+      for (const name of entries) {
+        if (!UUID_RE.test(name)) continue;
+        const entryDir = join(brainDir, name);
+        if (
+          existsSync(join(entryDir, '.system_generated'))
+          || existsSync(join(entryDir, 'transcript_full.jsonl'))
+          || existsSync(join(entryDir, 'transcript.jsonl'))
+        ) {
+          foundSessionStore = true;
+          liveIds.add(name.toLowerCase());
+        }
+      }
+    }
+  }
+
+  return foundSessionStore ? { liveIds } : null;
+}
+
+function isConversationDeleted(convId, liveSnapshot, { activeConvId = '', entryTs = 0, now = Date.now() } = {}) {
+  if (!liveSnapshot) return false;
+  const id = String(convId || '').trim();
+  if (!id || !UUID_RE.test(id)) return false;
+  if (activeConvId && id.toLowerCase() === String(activeConvId).trim().toLowerCase()) return false;
+  if (entryTs && now - entryTs < DELETED_SESSION_GRACE_MS) return false;
+  return !liveSnapshot.liveIds.has(id.toLowerCase());
+}
 
 function atomicWriteText(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
@@ -83,6 +189,23 @@ function safeFileSize(filePath) {
     const lst = lstatSync(filePath);
     if (lst.isSymbolicLink() || !lst.isFile()) return 0;
     return lst.size;
+  } catch {
+    return 0;
+  }
+}
+
+function safeEntrySizeRecursive(entryPath, depth = 0) {
+  if (depth > 32) return 0;
+  try {
+    const lst = lstatSync(entryPath);
+    if (lst.isSymbolicLink()) return 0;
+    if (lst.isFile()) return lst.size;
+    if (!lst.isDirectory()) return 0;
+    let total = 0;
+    for (const name of readdirSync(entryPath)) {
+      total += safeEntrySizeRecursive(join(entryPath, name), depth + 1);
+    }
+    return total;
   } catch {
     return 0;
   }
@@ -178,7 +301,7 @@ export function getStorageStats() {
       try {
         for (const name of readdirSync(diffCacheDir)) {
           if (name.startsWith('.')) continue;
-          const sz = safeFileSize(join(diffCacheDir, name));
+          const sz = safeEntrySizeRecursive(join(diffCacheDir, name));
           diffCacheCount++;
           diffCacheBytes += sz;
         }
@@ -224,15 +347,16 @@ export function getStorageStats() {
  *   temporary IDE diff-cache files (>6h), consumed/expired Undo backups (>1h), and stale `.tmp.*` files.
  * - `mode: 'manual'`: clears all snapshots, Undo backups, diff-cache files, and edit history while preserving `prefs.json`.
  */
-export async function runStorageCleanup({ mode = 'auto' } = {}) {
+export async function runStorageCleanup({ mode = 'auto', activeConversationId = '', pruneDeletedSessions = false } = {}) {
   const isManual = mode === 'manual';
   const before = getStorageStats();
   const prefs = loadPrefs();
   const maxBytes = (prefs.maxStorageMb || 64) * 1024 * 1024;
   const now = Date.now();
-
   const dirs = getAllDataDirs();
+  const liveSnapshot = !isManual && pruneDeletedSessions ? buildLiveSessionsSnapshot(dirs) : null;
   let removedFiles = 0;
+  const deletedSessionIds = new Set();
 
   // Step 1: Acquire per-dir locks and clean local metadata, diff-cache, and stale temp files
   const lockedDirs = [];
@@ -272,12 +396,12 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
             const p = join(diffCacheDir, name);
             try {
               const st = lstatSync(p);
-              if (st.isSymbolicLink() || !st.isFile()) continue;
+              if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) continue;
               if (isManual || now - st.mtimeMs > DIFF_CACHE_TTL_MS) {
-                rmSync(p, { force: true });
+                rmSync(p, { recursive: true, force: true });
                 removedFiles++;
               } else {
-                dcEntries.push({ p, mtimeMs: st.mtimeMs, size: st.size });
+                dcEntries.push({ p, mtimeMs: st.mtimeMs, size: st.isDirectory() ? safeEntrySizeRecursive(p) : st.size });
               }
             } catch {
               // ignore
@@ -289,7 +413,7 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
           for (const item of dcEntries) {
             if (remainingDiffCacheBytes + item.size > dcCap) {
               try {
-                rmSync(item.p, { force: true });
+                rmSync(item.p, { recursive: true, force: true });
                 removedFiles++;
               } catch {
                 // ignore
@@ -317,7 +441,18 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
         } else {
           const rawUndo = parseUndoJson(undoPath);
           survivingUndo = rawUndo
-            .filter((r) => !r.consumed && (Number(r.ts) || 0) >= now - UNDO_TTL_MS)
+            .filter((r) => {
+              if (!r || r.consumed || (Number(r.ts) || 0) < now - UNDO_TTL_MS) return false;
+              if (isConversationDeleted(r.conversationId, liveSnapshot, {
+                activeConvId: activeConversationId,
+                entryTs: Number(r.ts) || 0,
+                now,
+              })) {
+                deletedSessionIds.add(String(r.conversationId));
+                return false;
+              }
+              return true;
+            })
             .slice(-MAX_UNDO_RECORDS);
           if (survivingUndo.length !== rawUndo.length) {
             if (survivingUndo.length === 0) {
@@ -329,7 +464,7 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
         }
       }
 
-      // 1d. Merge `rewind-index.jsonl` + legacy `rewind-index.json` (rolling count cap only; byte quota applied in Step 2)
+      // 1d. Merge `rewind-index.jsonl` + legacy `rewind-index.json` (prune deleted sessions + rolling count cap; byte quota applied in Step 2)
       const jsonlPath = join(dir, 'rewind-index.jsonl');
       const legacyJsonPath = join(dir, 'rewind-index.json');
       let survivingEntries = [];
@@ -352,7 +487,19 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
           mergedById.set(e.id, e);
         }
         const allCount = mergedById.size;
-        survivingEntries = [...mergedById.values()]
+        const aliveEntries = [];
+        for (const e of mergedById.values()) {
+          if (isConversationDeleted(e.conversationId, liveSnapshot, {
+            activeConvId: activeConversationId,
+            entryTs: Number(e.ts) || 0,
+            now,
+          })) {
+            deletedSessionIds.add(String(e.conversationId));
+            continue;
+          }
+          aliveEntries.push(e);
+        }
+        survivingEntries = aliveEntries
           .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0))
           .slice(-MAX_CHECKPOINTS);
 
@@ -368,16 +515,88 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
         }
       }
 
-      // 1e. Clear `agent-edits.json` history on manual cleanup
+      // 1e. Clear `agent-edits.json` history on manual cleanup, or prune deleted sessions in auto mode
       const editsPath = join(dir, 'agent-edits.json');
-      if (isManual && existsSync(editsPath)) {
+      if (existsSync(editsPath)) {
         try {
           const parsed = JSON.parse(readFileSync(editsPath, 'utf-8'));
           if (parsed && typeof parsed === 'object') {
-            parsed.recentEdits = [];
-            parsed.editsByConversation = {};
-            parsed.updatedAt = now;
-            atomicWriteJson(editsPath, parsed);
+            if (isManual) {
+              parsed.recentEdits = [];
+              parsed.editsByConversation = {};
+              parsed.updatedAt = now;
+              atomicWriteJson(editsPath, parsed);
+            } else if (liveSnapshot) {
+              let editsDirty = false;
+              const latestTsByConv = new Map();
+              for (const e of survivingEntries) {
+                const cid = String(e?.conversationId || '').trim().toLowerCase();
+                const ts = Number(e?.ts) || 0;
+                if (cid && ts > (latestTsByConv.get(cid) || 0)) latestTsByConv.set(cid, ts);
+              }
+              if (parsed.conversationUpdatedAt && typeof parsed.conversationUpdatedAt === 'object') {
+                for (const [cidRaw, rawTs] of Object.entries(parsed.conversationUpdatedAt)) {
+                  const cid = String(cidRaw || '').trim().toLowerCase();
+                  const ts = Number(rawTs) || 0;
+                  if (cid && ts > (latestTsByConv.get(cid) || 0)) latestTsByConv.set(cid, ts);
+                }
+              }
+              for (const e of parsed.recentEdits || []) {
+                const cid = String(e?.conversationId || '').trim().toLowerCase();
+                const ts = Number(e?.ts) || 0;
+                if (cid && ts > (latestTsByConv.get(cid) || 0)) latestTsByConv.set(cid, ts);
+              }
+              if (parsed.editsByConversation && typeof parsed.editsByConversation === 'object') {
+                for (const cid of Object.keys(parsed.editsByConversation)) {
+                  const entryTs = latestTsByConv.get(cid.toLowerCase()) || 0;
+                  if (isConversationDeleted(cid, liveSnapshot, { activeConvId: activeConversationId, entryTs, now })) {
+                    delete parsed.editsByConversation[cid];
+                    deletedSessionIds.add(cid);
+                    editsDirty = true;
+                  }
+                }
+              }
+              if (parsed.conversationWorkspaces && typeof parsed.conversationWorkspaces === 'object') {
+                for (const cid of Object.keys(parsed.conversationWorkspaces)) {
+                  const entryTs = latestTsByConv.get(cid.toLowerCase()) || 0;
+                  if (isConversationDeleted(cid, liveSnapshot, { activeConvId: activeConversationId, entryTs, now })) {
+                    delete parsed.conversationWorkspaces[cid];
+                    deletedSessionIds.add(cid);
+                    editsDirty = true;
+                  }
+                }
+              }
+              if (parsed.conversationUpdatedAt && typeof parsed.conversationUpdatedAt === 'object') {
+                for (const cid of Object.keys(parsed.conversationUpdatedAt)) {
+                  const entryTs = latestTsByConv.get(cid.toLowerCase()) || 0;
+                  if (isConversationDeleted(cid, liveSnapshot, { activeConvId: activeConversationId, entryTs, now })) {
+                    delete parsed.conversationUpdatedAt[cid];
+                    deletedSessionIds.add(cid);
+                    editsDirty = true;
+                  }
+                }
+              }
+              if (Array.isArray(parsed.recentEdits)) {
+                const nextRecent = parsed.recentEdits.filter((e) => {
+                  const cidKey = String(e?.conversationId || '').trim().toLowerCase();
+                  const gone = isConversationDeleted(e?.conversationId, liveSnapshot, {
+                    activeConvId: activeConversationId,
+                    entryTs: Math.max(Number(e?.ts) || 0, latestTsByConv.get(cidKey) || 0),
+                    now,
+                  });
+                  if (gone) deletedSessionIds.add(String(e.conversationId));
+                  return !gone;
+                });
+                if (nextRecent.length !== parsed.recentEdits.length) {
+                  parsed.recentEdits = nextRecent;
+                  editsDirty = true;
+                }
+              }
+              if (editsDirty) {
+                parsed.updatedAt = now;
+                atomicWriteJson(editsPath, parsed);
+              }
+            }
           }
         } catch {
           // ignore
@@ -521,7 +740,8 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
             } catch {
               continue;
             }
-            if (now - curMtime < BLOB_GC_GRACE_MS) continue;
+            // Always honor BLOB_GC_GRACE_MS & refreshed mtimeMs so concurrent writers never lose a live blob!
+            if (now - curMtime < BLOB_GC_GRACE_MS || curMtime > info.mtimeMs) continue;
             try {
               rmSync(join(blobsDir, hash), { force: true });
               removedFiles++;
@@ -571,6 +791,9 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
     }
   }
 
+  for (const cid of deletedSessionIds) {
+    invalidateTranscriptCache(cid);
+  }
   invalidateRewindCaches();
   const after = getStorageStats();
 
@@ -581,6 +804,7 @@ export async function runStorageCleanup({ mode = 'auto' } = {}) {
     afterBytes: after.totalBytes,
     freedBytes: Math.max(0, before.totalBytes - after.totalBytes),
     removedFiles,
+    prunedSessions: deletedSessionIds.size,
     stats: after,
   };
 }

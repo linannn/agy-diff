@@ -1,22 +1,42 @@
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { extractAstSymbols } from './ast-parser.mjs';
 import { highlightHunks } from './highlighter.mjs';
 import { annotateHunksWithSymbols } from './hunk-annotator.mjs';
 import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.mjs';
+import { loadAgentEditsState } from './prefs-store.mjs';
 import { isDirectMemberOfRoot } from './worktree-discovery.mjs';
 
 const ID_RE = /^[0-9a-f-]{8,}$/i;
-const MAX_CACHED_CONVERSATIONS = 8;
+const MAX_CACHED_CONVERSATIONS = 16;
 const MAX_OP_TEXT_LEN = 128 * 1024;
 const TAIL_CHUNK_BYTES = 2 * 1024 * 1024;
-const transcriptCache = new Map(); // convId -> incremental byte-safe parser state
+const transcriptCache = new Map(); // `${convId}|${fallbackCwd}` -> incremental byte-safe parser state
+
+const AGY_FAST_APPLY_EDITS_TOOL = 'mcp_agy-fast_fast_apply_edits';
+const AGY_FAST_SERVER = 'agy-fast_fast';
 
 const TOOL_ERROR_PREFIX_RE = /^(?:Error|Failed|Cannot|Unable|Invalid|Permission denied)\b/i;
 const TOOL_ERROR_BODY_RE = /(?:target not found|does not exist|already exists|not found in file|no match|failed to edit|failed to write)/i;
 const EDIT_OK_RE = /Made \d+ replacements? in (.+?) starting at line (\d+)/;
 const WRITE_OK_RE = /^(?:Created|Updated|Wrote|Appended|Overwrote)\b/i;
+const APPLY_EDITS_OK_RE = /^Applied edits to (\d+) file\(s\)(?: \((\d+) unchanged\))?:/;
+const APPLY_EDITS_PARTIAL_RE = /^Partial edit applied \((\d+)\/(\d+) file\(s\) written(?:, (\d+) unchanged)?; (\d+) file\(s\) failed/;
+const APPLY_EDITS_DRY_RUN_RE = /^(?:Dry run validated \d+ file\(s\)|Partial dry-run \()/;
+const APPLY_EDITS_ABORT_RE = /^(?:Validation failed \(0 files modified\)|Atomic edit aborted \(0 files modified\)|Edit aborted \(0 files modified\)|Write failed \(changes rolled back\)|Error: '(?:edits|cwd)' |Error:[^\r\n]*\(0 files modified\))/;
+const APPLY_EDITS_ROLLBACK_INCOMPLETE_RE = /^Write failed \(rollback incomplete\b/;
+
+export function invalidateTranscriptCache(conversationId = '') {
+  if (!conversationId) {
+    transcriptCache.clear();
+    return;
+  }
+  const prefix = `${conversationId}|`;
+  for (const k of [...transcriptCache.keys()]) {
+    if (k === conversationId || k.startsWith(prefix)) transcriptCache.delete(k);
+  }
+}
 
 function splitTextLines(content) {
   const s = String(content ?? '');
@@ -59,6 +79,20 @@ function locateTranscriptFile(conversationId) {
   return null;
 }
 
+function resolveSessionFallbackCwd(conversationId, callerFallbackCwd = '') {
+  if (conversationId) {
+    const state = loadAgentEditsState();
+    const recordedWs = state?.conversationWorkspaces?.[conversationId];
+    if (typeof recordedWs === 'string' && recordedWs.trim() && isAbsolute(recordedWs.trim())) {
+      return { cwd: canonicalizePath(recordedWs.trim()), authoritative: true };
+    }
+  }
+  if (callerFallbackCwd && typeof callerFallbackCwd === 'string' && isAbsolute(callerFallbackCwd.trim())) {
+    return { cwd: canonicalizePath(callerFallbackCwd.trim()), authoritative: false };
+  }
+  return { cwd: '', authoritative: false };
+}
+
 function unquoteArg(val) {
   if (typeof val !== 'string') return val;
   if ((val.startsWith('"') && val.endsWith('"')) || val === 'true' || val === 'false' || val === 'null' || /^-?\d+$/.test(val)) {
@@ -69,6 +103,387 @@ function unquoteArg(val) {
     }
   }
   return val;
+}
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function parseMaybeJsonValue(val) {
+  const unquoted = unquoteArg(val);
+  if (typeof unquoted !== 'string') return unquoted;
+  const trimmed = unquoted.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  return unquoted;
+}
+
+function expandHomePath(p) {
+  const s = String(p || '').trim();
+  if (!s) return '';
+  if (s === '~') return homedir();
+  if (s.startsWith('~/') || s.startsWith('~\\')) return join(homedir(), s.slice(2));
+  return s;
+}
+
+function normalizeRelPosix(p) {
+  return String(p || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(?:\.\/)+/, '')
+    .replace(/\/+$/, '');
+}
+
+function stripTranscriptEnvelope(content) {
+  let text = String(content ?? '');
+  while (/^(?:Created At|Completed At):[^\r\n]*(?:\r?\n|$)/.test(text)) {
+    text = text.replace(/^(?:Created At|Completed At):[^\r\n]*(?:\r?\n|$)/, '');
+  }
+  const body = text.trim();
+  const hadStepErrorPrefix = /^Encountered error in step execution:\s*/i.test(body);
+  const unwrapped = hadStepErrorPrefix
+    ? body.replace(/^Encountered error in step execution:\s*/i, '').trim()
+    : body;
+  return { body, unwrapped, hadStepErrorPrefix };
+}
+
+function extractApplyEditsCall(tc) {
+  const name = tc?.name;
+  const args = tc?.args || {};
+  let innerArgs = null;
+
+  if (name === AGY_FAST_APPLY_EDITS_TOOL) {
+    innerArgs = isPlainObject(args) ? args : {};
+  } else if (name === 'call_mcp_tool') {
+    const server = String(unquoteArg(args.ServerName) || '').trim();
+    const tool = String(unquoteArg(args.ToolName) || '').trim();
+    if (server === AGY_FAST_SERVER && tool === 'apply_edits') {
+      const parsedArgs = parseMaybeJsonValue(args.Arguments);
+      innerArgs = isPlainObject(parsedArgs) ? parsedArgs : {};
+    }
+  }
+  if (!innerArgs) return null;
+
+  const dryRunVal = unquoteArg(innerArgs.dryRun);
+  const dryRun = dryRunVal === true || dryRunVal === 'true';
+  const parsedEdits = parseMaybeJsonValue(innerArgs.edits);
+  const edits = Array.isArray(parsedEdits) ? parsedEdits : [];
+  const cwdVal = String(unquoteArg(innerArgs.cwd) || '').trim();
+  return { dryRun, cwd: cwdVal, edits };
+}
+
+function normalizeApplyEditsHunk(rawHunk) {
+  if (!isPlainObject(rawHunk)) return null;
+  const targetVal = rawHunk.target ?? rawHunk.oldText ?? rawHunk.old_string;
+  const replacementVal = rawHunk.replacement ?? rawHunk.newText ?? rawHunk.new_string;
+  if (typeof targetVal !== 'string' || typeof replacementVal !== 'string') return null;
+  const startLineNum = Number(unquoteArg(rawHunk.startLine));
+  const replaceAllVal = unquoteArg(rawHunk.replaceAll);
+  return {
+    target: targetVal,
+    replacement: replacementVal,
+    startLineHint: Number.isFinite(startLineNum) && startLineNum > 0 ? Math.trunc(startLineNum) : null,
+    replaceAll: replaceAllVal === true || replaceAllVal === 'true',
+  };
+}
+
+function matchBatchFile(batch, rawKey, { allowBasename = true } = {}) {
+  const key = normalizeRelPosix(rawKey);
+  if (!key) return null;
+  for (const f of batch.files) {
+    if (f.relKeys.has(key)) return { file: f, exact: true };
+  }
+  if (!allowBasename) return null;
+  const base = basename(key);
+  if (base) {
+    const hits = batch.files.filter((f) => f.baseName === base);
+    if (hits.length === 1) return { file: hits[0], exact: false };
+  }
+  return null;
+}
+
+function pickPendingApplyEditsBatch(pendingBatches, stepCallId, pathHints = [], { mode = 'real' } = {}) {
+  const unresolved = pendingBatches.filter((b) => {
+    if (b.resolved) return false;
+    if (mode === 'dryRun') return Boolean(b.dryRun);
+    if (mode === 'real') return !b.dryRun && !b.noOps;
+    return true; // 'any': real, dryRun, or noOps placeholders
+  });
+  if (unresolved.length === 0) return null;
+
+  if (stepCallId) {
+    const byId = unresolved.find((b) => b.callId && b.callId === stepCallId);
+    if (byId) return byId;
+    if (unresolved.some((b) => Boolean(b.callId))) return null;
+  }
+
+  if (pathHints.length > 0 && unresolved.length > 1) {
+    // Count how many unresolved batches contain each basename so ambiguous basenames never outscore exact paths
+    const basenameBatchCounts = new Map();
+    for (const b of unresolved) {
+      const seenBases = new Set(b.files.map((f) => f.baseName).filter(Boolean));
+      for (const base of seenBases) {
+        basenameBatchCounts.set(base, (basenameBatchCounts.get(base) || 0) + 1);
+      }
+    }
+
+    let best = null;
+    let bestScore = 0;
+    for (const b of unresolved) {
+      let score = 0;
+      for (const h of pathHints) {
+        const normH = normalizeRelPosix(h);
+        const exactHit = matchBatchFile(b, normH, { allowBasename: false });
+        if (exactHit) {
+          score += 100;
+        } else {
+          const base = basename(normH);
+          if (base && basenameBatchCounts.get(base) === 1 && matchBatchFile(b, normH, { allowBasename: true })) {
+            score += 1;
+          }
+        }
+      }
+      if (score > bestScore) {
+        best = b;
+        bestScore = score;
+      }
+    }
+    if (best) return best;
+  }
+
+  return unresolved[0] || null;
+}
+
+function resolveApplyEditsGenericStep(step, parserState, { body, unwrapped }) {
+  const pendingBatches = parserState.pendingApplyEditsBatches || [];
+  if (!pendingBatches.some((b) => !b.resolved)) return false;
+
+  const stepCallId = step.tool_call_id || step.call_id || '';
+
+  // 0. Dry run receipts ONLY resolve dryRun placeholder batches and NEVER cancel real edit batches
+  if (APPLY_EDITS_DRY_RUN_RE.test(unwrapped)) {
+    const dryHints = [];
+    for (const rawLine of unwrapped.split(/\r?\n/)) {
+      const m = /^- (.+?)(?:\s+hunk\s+#\d+)?:/.exec(rawLine.trim());
+      if (m) dryHints.push(normalizeRelPosix(m[1]));
+    }
+    const dryBatch = pickPendingApplyEditsBatch(pendingBatches, stepCallId, dryHints, { mode: 'dryRun' });
+    if (dryBatch) dryBatch.resolved = true;
+    return true;
+  }
+
+  // 1. Full applied (including optional unchanged no-ops and optional Verify PASS/FAIL/TIMEOUT/ERROR)
+  const okMatch = APPLY_EDITS_OK_RE.exec(unwrapped);
+  if (okMatch) {
+    const writtenCount = Number(okMatch[1]);
+    const unchangedCount = Number(okMatch[2] || 0);
+    const summaryLines = unwrapped.split(/\r?\n/);
+    const appliedKeys = [];
+    const unchangedKeys = [];
+    let listOmitted = /\blist omitted\b/i.test(summaryLines[0] || '');
+    for (let i = 1; i < summaryLines.length; i++) {
+      const line = summaryLines[i].trim();
+      if (!line) break; // Blank line separates file summary from Verify or diff blocks
+      if (line.startsWith('...')) {
+        listOmitted = true;
+        continue;
+      }
+      const m = /^- (.+?):\s*(.+)$/.exec(line);
+      if (!m) continue;
+      const key = normalizeRelPosix(m[1]);
+      if (/^unchanged\s*\(no-op\b/i.test(m[2].trim())) {
+        unchangedKeys.push(key);
+      } else {
+        appliedKeys.push(key);
+      }
+    }
+    const batch = pickPendingApplyEditsBatch(pendingBatches, stepCallId, [...appliedKeys, ...unchangedKeys], { mode: 'real' });
+    if (!batch) return true;
+
+    batch.resolved = true;
+    const appliedFiles = new Set(appliedKeys.map((k) => matchBatchFile(batch, k)?.file).filter(Boolean));
+    const unchangedFiles = new Set(unchangedKeys.map((k) => matchBatchFile(batch, k)?.file).filter(Boolean));
+    const allUnchangedKnown = unchangedCount === 0 || unchangedFiles.size >= unchangedCount;
+
+    for (const f of batch.files) {
+      let markFailed = false;
+      let markUncertain = false;
+      if (writtenCount === 0 || unchangedFiles.has(f)) {
+        markFailed = true;
+      } else if (appliedFiles.has(f)) {
+        markFailed = false;
+      } else if (listOmitted && !allUnchangedKnown) {
+        // Verify diagnostics displaced summary lines while unchanged files remain unaccounted for
+        markUncertain = true;
+      }
+      for (const op of f.ops) {
+        op.resolved = true;
+        if (markFailed) op.failed = true;
+        if (markUncertain) op.uncertain = true;
+      }
+    }
+    return true;
+  }
+
+  // 2. Partial best-effort applied (isError: true on MCP, status: ERROR in transcript, some files written!)
+  const partialMatch = APPLY_EDITS_PARTIAL_RE.exec(unwrapped);
+  if (partialMatch) {
+    const writtenCount = Number(partialMatch[1]);
+    const noOpCount = Number(partialMatch[3] || 0);
+    const failedFileCount = Number(partialMatch[4]);
+    const appliedKeys = [];
+    const unchangedKeys = [];
+    const failedKeys = [];
+    let appliedOmitted = /\blist omitted\b/i.test(unwrapped)
+      || /\.\.\.\s*\(\+\d+\s+more applied file\(s\) omitted/i.test(unwrapped);
+    let failedOmitted = false;
+
+    let section = '';
+    for (const rawLine of unwrapped.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^Failed\b/i.test(line)) {
+        section = 'failed';
+        continue;
+      }
+      if (/^Applied:/i.test(line)) {
+        section = 'applied';
+        if (/list omitted/i.test(line)) appliedOmitted = true;
+        continue;
+      }
+      if (/^Verify\b/i.test(line)) {
+        section = '';
+        continue;
+      }
+      if (section === 'failed' && /^\.\.\./.test(line)) {
+        failedOmitted = true;
+        continue;
+      }
+      if (section === 'applied' && /^\.\.\./.test(line)) {
+        appliedOmitted = true;
+        continue;
+      }
+      if (section === 'applied' && line.startsWith('- ')) {
+        const m = /^- (.+?):\s*(.+)$/.exec(line);
+        if (m) {
+          const key = normalizeRelPosix(m[1]);
+          if (/^unchanged\s*\(no-op\b/i.test(m[2].trim())) unchangedKeys.push(key);
+          else appliedKeys.push(key);
+        }
+      } else if (section === 'failed' && line.startsWith('- ')) {
+        const m = /^- (.+?)(?:\s+hunk\s+#\d+)?:/.exec(line);
+        if (m) failedKeys.push(normalizeRelPosix(m[1]));
+      }
+    }
+
+    const batch = pickPendingApplyEditsBatch(pendingBatches, stepCallId, [...appliedKeys, ...unchangedKeys, ...failedKeys], { mode: 'real' });
+    if (!batch) return true;
+
+    batch.resolved = true;
+    const appliedFiles = new Set(appliedKeys.map((k) => matchBatchFile(batch, k)?.file).filter(Boolean));
+    const unchangedFiles = new Set(unchangedKeys.map((k) => matchBatchFile(batch, k)?.file).filter(Boolean));
+    const failedFiles = new Set(failedKeys.map((k) => matchBatchFile(batch, k)?.file).filter(Boolean));
+    const remainderUniquelyApplied = !failedOmitted && noOpCount === 0 && failedFiles.size >= failedFileCount;
+
+    for (const f of batch.files) {
+      let markFailed = false;
+      let markUncertain = false;
+      if (writtenCount === 0 || unchangedFiles.has(f) || failedFiles.has(f)) {
+        markFailed = true;
+      } else if (appliedFiles.has(f)) {
+        markFailed = false;
+      } else if (!appliedOmitted && appliedFiles.size > 0) {
+        markFailed = true;
+      } else if (appliedOmitted) {
+        if (!remainderUniquelyApplied) {
+          // Omitted failures or no-ops prevent proving this unlisted file was written
+          markFailed = true;
+          markUncertain = true;
+        }
+      }
+      for (const op of f.ops) {
+        op.resolved = true;
+        if (markFailed) op.failed = true;
+        if (markUncertain) op.uncertain = true;
+      }
+    }
+    return true;
+  }
+
+  // 3. Explicit 0-files-modified abort/validation/rollback (may belong to a dryRun, noOps, or real batch!)
+  if (APPLY_EDITS_ABORT_RE.test(unwrapped)) {
+    const errorHints = [];
+    for (const rawLine of unwrapped.split(/\r?\n/)) {
+      const m = /^- (.+?)(?:\s+hunk\s+#\d+)?:/.exec(rawLine.trim());
+      if (m) errorHints.push(normalizeRelPosix(m[1]));
+    }
+    const batch = pickPendingApplyEditsBatch(pendingBatches, stepCallId, errorHints, { mode: 'any' });
+    if (batch) {
+      batch.resolved = true;
+      for (const f of batch.files) {
+        for (const op of f.ops) {
+          op.resolved = true;
+          op.failed = true;
+        }
+      }
+    }
+    return true;
+  }
+
+  // 4. Write failed with incomplete rollback -> per-file disk state is uncertain; mark uncertain so rewind will NOT guess
+  if (APPLY_EDITS_ROLLBACK_INCOMPLETE_RE.test(unwrapped)) {
+    const batch = pickPendingApplyEditsBatch(pendingBatches, stepCallId, [], { mode: 'real' });
+    if (batch) {
+      batch.resolved = true;
+      for (const f of batch.files) {
+        for (const op of f.ops) {
+          op.resolved = true;
+          op.uncertain = true;
+        }
+      }
+    }
+    return true;
+  }
+
+  // 5. Tool schema validation failure or explicit callId-matched error targeting an unresolved batch
+  const isErrorStep = step.is_error === true || /^error$/i.test(String(step.status || ''));
+  if (/^Encountered error in tool validation:/i.test(body)) {
+    const matchesById = Boolean(stepCallId && pendingBatches.some((b) => !b.resolved && b.callId === stepCallId));
+    const mentionsEdits = /\/edits\b|'edits'|"edits"|apply_edits/i.test(body);
+    if (matchesById || mentionsEdits) {
+      const batch = pickPendingApplyEditsBatch(pendingBatches, stepCallId, [], { mode: 'any' });
+      if (batch) {
+        batch.resolved = true;
+        for (const f of batch.files) {
+          for (const op of f.ops) {
+            op.resolved = true;
+            op.failed = true;
+          }
+        }
+        return true;
+      }
+    }
+  } else if (isErrorStep && stepCallId) {
+    const byId = pendingBatches.find((b) => !b.resolved && b.callId === stepCallId);
+    if (byId) {
+      byId.resolved = true;
+      for (const f of byId.files) {
+        for (const op of f.ops) {
+          op.resolved = true;
+          op.failed = true;
+        }
+      }
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function extractUserPromptSnippet(content) {
@@ -245,6 +660,34 @@ function findLineInCurrentFile(fileText, needle, hintLine = null) {
   return found ? Math.max(1, found - firstIdx) : null;
 }
 
+function findAllLinesInCurrentFile(fileText, needle, maxMatches = 32) {
+  if (!fileText || !needle) return [];
+  const hay = String(fileText).replace(/\r\n/g, '\n');
+  const ned = String(needle).replace(/\r\n/g, '\n');
+  if (!ned) return [];
+  const lines = [];
+  const seen = new Set();
+  let pos = 0;
+  let scannedIdx = 0;
+  let curLine = 1;
+  let inspected = 0;
+  while (lines.length < maxMatches && inspected < 256) {
+    const idx = hay.indexOf(ned, pos);
+    if (idx < 0) break;
+    inspected++;
+    for (let i = scannedIdx; i < idx; i++) {
+      if (hay.charCodeAt(i) === 10) curLine++;
+    }
+    scannedIdx = idx;
+    if (!seen.has(curLine)) {
+      seen.add(curLine);
+      lines.push(curLine);
+    }
+    pos = idx + Math.max(1, ned.length);
+  }
+  return lines;
+}
+
 function fileStemOf(relPath) {
   const base = basename(relPath);
   const dot = base.lastIndexOf('.');
@@ -282,6 +725,7 @@ function processTranscriptLine(line, parserState) {
     };
     parserState.allTurns.push(parserState.currentTurn);
     parserState.pendingEditOps = [];
+    parserState.pendingApplyEditsBatches = [];
     return;
   }
 
@@ -298,6 +742,7 @@ function processTranscriptLine(line, parserState) {
 
   if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
     parserState.pendingEditOps = [];
+    parserState.pendingApplyEditsBatches = [];
     for (const tc of step.tool_calls) {
       const name = tc?.name;
       const args = tc?.args || {};
@@ -352,14 +797,149 @@ function processTranscriptLine(line, parserState) {
           parserState.currentTurn.ops.push(op);
           parserState.pendingEditOps.push(op);
         }
+      } else {
+        const aeCall = extractApplyEditsCall(tc);
+        if (aeCall) {
+          const fallbackCwd = parserState.fallbackCwd || '';
+          const expandedCallCwd = expandHomePath(aeCall.cwd);
+          let baseCwd = '';
+          if (expandedCallCwd) {
+            baseCwd = isAbsolute(expandedCallCwd)
+              ? resolve(expandedCallCwd)
+              : (fallbackCwd ? resolve(fallbackCwd, expandedCallCwd) : '');
+          } else if (fallbackCwd) {
+            baseCwd = fallbackCwd;
+          }
+          const canonBaseCwd = baseCwd ? canonicalizePath(baseCwd) : '';
+          const cwdGuessed = !(expandedCallCwd && isAbsolute(expandedCallCwd)) && !parserState.fallbackAuthoritative;
+
+          const batchFilesByKey = new Map();
+          for (const rawEntry of aeCall.edits) {
+            if (!isPlainObject(rawEntry)) continue;
+            const rawPathOrig = String(unquoteArg(rawEntry.path || rawEntry.Path || rawEntry.file_path) || '').trim();
+            const expandedPath = expandHomePath(rawPathOrig);
+            if (!expandedPath || expandedPath.includes('\0')) continue;
+            const isExplicitAbs = isAbsolute(expandedPath);
+
+            const relKeys = new Set();
+            if (!isExplicitAbs) {
+              const kRaw = normalizeRelPosix(rawPathOrig);
+              if (kRaw) relKeys.add(kRaw);
+            }
+
+            let resolvedPath = '';
+            if (isExplicitAbs) {
+              resolvedPath = resolve(expandedPath);
+            } else if (baseCwd) {
+              resolvedPath = resolve(baseCwd, expandedPath);
+            }
+            const absPath = resolvedPath ? canonicalizePath(resolvedPath) : '';
+            if (baseCwd && resolvedPath) {
+              const kRel = normalizeRelPosix(relative(baseCwd, resolvedPath));
+              if (kRel) relKeys.add(kRel);
+            }
+            if (canonBaseCwd && absPath) {
+              const kCanonRel = normalizeRelPosix(relative(canonBaseCwd, absPath));
+              if (kCanonRel) relKeys.add(kCanonRel);
+            }
+
+            const fileMapKey = absPath || `raw:${normalizeRelPosix(rawPathOrig)}`;
+            let fileRec = batchFilesByKey.get(fileMapKey);
+            if (!fileRec) {
+              fileRec = {
+                absPath,
+                relKeys,
+                baseName: basename(absPath || rawPathOrig),
+                ops: [],
+              };
+              batchFilesByKey.set(fileMapKey, fileRec);
+            } else {
+              for (const k of relKeys) fileRec.relKeys.add(k);
+            }
+
+            // Dry-run batches record path hints ONLY so abort/dry-run receipts match without emitting ops
+            if (aeCall.dryRun) continue;
+            if (!absPath) continue;
+            if (!isExplicitAbs && cwdGuessed && !existsSync(resolvedPath)) continue;
+
+            const entryOps = [];
+            if (typeof rawEntry.create === 'string') {
+              const rawContent = rawEntry.create;
+              const overwriteVal = unquoteArg(rawEntry.overwrite);
+              entryOps.push({
+                callId,
+                tool: 'apply_edits_create',
+                absPath,
+                rawPath: rawPathOrig,
+                content: rawContent.slice(0, MAX_OP_TEXT_LEN),
+                contentTruncated: rawContent.length > MAX_OP_TEXT_LEN,
+                overwrite: overwriteVal === true || overwriteVal === 'true',
+                append: false,
+                startLineHint: 1,
+                cwdGuessed: !isExplicitAbs && cwdGuessed,
+                resolved: false,
+                failed: false,
+                createdAt: step.created_at || '',
+              });
+            } else if (rawEntry.hunks !== undefined) {
+              const parsedHunks = parseMaybeJsonValue(rawEntry.hunks);
+              if (Array.isArray(parsedHunks)) {
+                for (const rawHunk of parsedHunks) {
+                  const norm = normalizeApplyEditsHunk(rawHunk);
+                  if (!norm) continue;
+                  entryOps.push({
+                    callId,
+                    tool: 'apply_edits_hunk',
+                    absPath,
+                    rawPath: rawPathOrig,
+                    target: norm.target.slice(0, MAX_OP_TEXT_LEN),
+                    replacement: norm.replacement.slice(0, MAX_OP_TEXT_LEN),
+                    targetTruncated: norm.target.length > MAX_OP_TEXT_LEN,
+                    replacementTruncated: norm.replacement.length > MAX_OP_TEXT_LEN,
+                    startLineHint: norm.startLineHint,
+                    replaceAll: norm.replaceAll,
+                    cwdGuessed: !isExplicitAbs && cwdGuessed,
+                    resolved: false,
+                    failed: false,
+                    createdAt: step.created_at || '',
+                  });
+                }
+              }
+            }
+
+            for (const op of entryOps) {
+              fileRec.ops.push(op);
+              parserState.currentTurn.ops.push(op);
+            }
+          }
+
+          const batchFiles = [...batchFilesByKey.values()];
+          const hasAnyOps = batchFiles.some((f) => f.ops.length > 0);
+          parserState.pendingApplyEditsBatches.push({
+            callId,
+            dryRun: aeCall.dryRun,
+            noOps: !aeCall.dryRun && !hasAnyOps,
+            resolved: false,
+            files: batchFiles,
+          });
+        }
       }
     }
     return;
   }
 
-  if (step.type === 'GENERIC' && parserState.pendingEditOps.length > 0) {
+  if (step.type === 'GENERIC' && (parserState.pendingEditOps.length > 0 || (parserState.pendingApplyEditsBatches || []).length > 0)) {
     const content = typeof step.content === 'string' ? step.content : '';
-    const trimmed = content.trim();
+    const envelope = stripTranscriptEnvelope(content);
+
+    // Handle `agy-fast` batch receipts first so they never cross-match parallel edit_file/write_file ops
+    if (resolveApplyEditsGenericStep(step, parserState, envelope)) {
+      return;
+    }
+
+    if (parserState.pendingEditOps.length === 0) return;
+
+    const trimmed = envelope.body;
     const stepCallId = step.tool_call_id || step.call_id || '';
     const anyOpHasCallId = parserState.pendingEditOps.some((op) => Boolean(op.callId));
 
@@ -439,7 +1019,7 @@ function processTranscriptLine(line, parserState) {
  * NEVER corrupted across chunk boundaries, short reads loop to completion, and inode
  * changes reset cleanly.
  */
-export function parseConversationTurns(conversationId) {
+export function parseConversationTurns(conversationId, { fallbackCwd = '' } = {}) {
   const filePath = locateTranscriptFile(conversationId);
   if (!filePath) return { found: false, etag: 'none', turns: [] };
 
@@ -450,7 +1030,11 @@ export function parseConversationTurns(conversationId) {
     return { found: false, etag: 'none', turns: [] };
   }
 
-  let cached = transcriptCache.get(conversationId);
+  const fb = resolveSessionFallbackCwd(conversationId, fallbackCwd);
+  const normFallback = fb.cwd;
+  const cacheKey = `${conversationId}|${normFallback}|${fb.authoritative ? '1' : '0'}`;
+
+  let cached = transcriptCache.get(cacheKey);
   const expectedKey = `${filePath}:${st.ino}:${st.mtimeMs}:${st.size}`;
   if (cached && cached.key === expectedKey) {
     return cached.parsed;
@@ -468,6 +1052,8 @@ export function parseConversationTurns(conversationId) {
     : {
         filePath,
         ino: st.ino,
+        fallbackCwd: normFallback,
+        fallbackAuthoritative: fb.authoritative,
         key: '',
         offset: 0,
         remainderBuf: Buffer.alloc(0),
@@ -475,6 +1061,7 @@ export function parseConversationTurns(conversationId) {
         currentTurn: null,
         turnCounter: 0,
         pendingEditOps: [],
+        pendingApplyEditsBatches: [],
         parsed: null,
       };
 
@@ -543,7 +1130,7 @@ export function parseConversationTurns(conversationId) {
   parserState.key = parsed.etag;
   parserState.parsed = parsed;
 
-  transcriptCache.set(conversationId, parserState);
+  transcriptCache.set(cacheKey, parserState);
   if (transcriptCache.size > MAX_CACHED_CONVERSATIONS) {
     transcriptCache.delete(transcriptCache.keys().next().value);
   }
@@ -587,19 +1174,28 @@ async function buildFileCardFromOps(absPath, ops, rootCanon, { previewLines = 60
   let isNewWrite = false;
 
   for (const op of ops) {
-    if (op.tool === 'edit_file') {
-      const locatedLine = op.startLineHint
-        ? (findLineInCurrentFile(currentContent, op.replacement, op.startLineHint) || op.startLineHint)
-        : (findLineInCurrentFile(currentContent, op.replacement) || 1);
-      const opHunks = buildHunkFromReplacement(op.target, op.replacement, locatedLine);
-      for (const h of opHunks) {
-        for (const l of h.lines) {
-          if (l.type === 'add') added++;
-          else if (l.type === 'del') removed++;
+    if (op.tool === 'edit_file' || op.tool === 'apply_edits_hunk') {
+      const locatedLines = op.replaceAll && currentContent && op.replacement
+        ? findAllLinesInCurrentFile(currentContent, op.replacement)
+        : [];
+      const targetLines = locatedLines.length > 0
+        ? locatedLines
+        : [
+            op.startLineHint
+              ? (findLineInCurrentFile(currentContent, op.replacement, op.startLineHint) || op.startLineHint)
+              : (findLineInCurrentFile(currentContent, op.replacement) || 1),
+          ];
+      for (const locatedLine of targetLines) {
+        const opHunks = buildHunkFromReplacement(op.target, op.replacement, locatedLine);
+        for (const h of opHunks) {
+          for (const l of h.lines) {
+            if (l.type === 'add') added++;
+            else if (l.type === 'del') removed++;
+          }
+          hunks.push(h);
         }
-        hunks.push(h);
       }
-    } else if (op.tool === 'write_file') {
+    } else if (op.tool === 'write_file' || op.tool === 'apply_edits_create') {
       isNewWrite = !op.overwrite && !op.append;
       const writeLines = splitTextLines(op.content);
       added += writeLines.length;
@@ -750,12 +1346,12 @@ export async function buildTurnView(
   conversationId,
   workspaceRoot,
   requestedTurnNumber = null,
-  { previewLines = 60, inlinePreviewFiles = 6 } = {},
+  { previewLines = 60, inlinePreviewFiles = 6, fallbackCwd = '' } = {},
 ) {
   const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
     ? canonicalizePath(workspaceRoot)
     : '';
-  const parsed = parseConversationTurns(conversationId);
+  const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || rootCanon });
   if (!rootCanon || !parsed.found || parsed.turns.length === 0) {
     return {
       ok: true,
@@ -841,11 +1437,11 @@ export async function buildTurnView(
 /**
  * Loads full turn-scoped diff for a single file inside `workspaceRoot`.
  */
-export async function getTurnSingleFileDiff(conversationId, workspaceRoot, relOrAbsPath, requestedTurnNumber = null, { full = false } = {}) {
+export async function getTurnSingleFileDiff(conversationId, workspaceRoot, relOrAbsPath, requestedTurnNumber = null, { full = false, fallbackCwd = '' } = {}) {
   const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
     ? canonicalizePath(workspaceRoot)
     : '';
-  const parsed = parseConversationTurns(conversationId);
+  const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || rootCanon });
   if (!rootCanon || !parsed.found || parsed.turns.length === 0) return null;
 
   const scopedTurns = parsed.turns
@@ -881,12 +1477,12 @@ export async function buildSessionFallbackFiles(
   conversationId,
   workspaceRoot,
   excludeAbsPaths = new Set(),
-  { previewLines = 60, inlinePreviewFiles = 6 } = {},
+  { previewLines = 60, inlinePreviewFiles = 6, fallbackCwd = '' } = {},
 ) {
   const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
     ? canonicalizePath(workspaceRoot)
     : '';
-  const parsed = parseConversationTurns(conversationId);
+  const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || rootCanon });
   if (!rootCanon || !parsed.found || parsed.turns.length === 0) return [];
 
   const opsByAbs = new Map();
@@ -915,11 +1511,11 @@ export async function buildSessionFallbackFiles(
  * Loads full conversation-scoped edit diff for a single workspace file.
  * Requires non-empty `workspaceRoot` and strictly enforces `isInsideRoot(rootCanon, op.absPath)`.
  */
-export async function getSessionSingleFileDiff(conversationId, workspaceRoot, relOrAbsPath, { full = false } = {}) {
+export async function getSessionSingleFileDiff(conversationId, workspaceRoot, relOrAbsPath, { full = false, fallbackCwd = '' } = {}) {
   const rootCanon = workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()
     ? canonicalizePath(workspaceRoot)
     : '';
-  const parsed = parseConversationTurns(conversationId);
+  const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || rootCanon });
   if (!rootCanon || !parsed.found || parsed.turns.length === 0) return null;
 
   const matchingOps = [];
@@ -946,8 +1542,8 @@ export async function getSessionSingleFileDiff(conversationId, workspaceRoot, re
  * Returns the set AND chronological sequence of all canonical file absolute paths edited
  * across the conversation (`orderedPaths` last item = latest file touched in this session).
  */
-export function getConversationEditedPaths(conversationId) {
-  const parsed = parseConversationTurns(conversationId);
+export function getConversationEditedPaths(conversationId, { fallbackCwd = '' } = {}) {
+  const parsed = parseConversationTurns(conversationId, { fallbackCwd });
   const paths = new Set();
   const orderedPaths = [];
   for (const t of parsed.turns) {

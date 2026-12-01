@@ -128,7 +128,7 @@ html, body {
   font-weight: 600;
   padding: 1px 2px 1px 0;
   cursor: pointer;
-  max-width: 104px;
+  max-width: 92px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -342,10 +342,21 @@ html, body {
   font-family: var(--jp-mono);
   font-size: 10.5px;
   color: var(--jp-fg-2);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  display: block;
+  margin-top: 4px;
+  word-break: break-all;
+}
+.toast-details {
+  margin-top: 3px;
+}
+.toast-details > summary {
+  font-size: 10.5px;
+  color: var(--jp-fg-2);
+  cursor: pointer;
+  user-select: none;
+}
+.toast-details > summary:hover {
+  color: var(--jp-fg);
 }
 
 .summary-bar {
@@ -357,11 +368,44 @@ html, body {
   color: var(--jp-fg-2);
   padding: 0 2px;
 }
-.summary-bar > span:first-child {
+.summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.summary-left > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.summary-pill-btn {
+  padding: 1.5px 6.5px;
+  border-radius: 5px;
+  border: 1px solid var(--jp-border);
+  background: var(--jp-bg-2);
+  color: var(--jp-fg-2);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.12s;
+}
+.summary-pill-btn:hover {
+  border-color: var(--jp-accent);
+  color: var(--jp-fg);
+}
+.summary-pill-btn.primary {
+  border-color: color-mix(in srgb, var(--jp-accent) 45%, transparent);
+  background: var(--jp-accent-bg);
+  color: var(--jp-accent);
+  font-weight: 600;
+}
+.summary-pill-btn.primary:hover {
+  background: var(--jp-accent);
+  border-color: var(--jp-accent);
+  color: #fff;
 }
 .add { color: var(--jp-add-fg); font-family: var(--jp-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
 .del { color: var(--jp-del-fg); font-family: var(--jp-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
@@ -429,31 +473,48 @@ html, body {
   font-size: 11.5px;
 }
 
-/* Sleek single-line File Card Header (VS Code / Linear style: filename + inline dir, gradient hover actions) */
+/* Sleek single-line File Card Header with clear visual separation & sticky header */
+.files-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
 .file-card {
-  border: 1px solid var(--jp-border);
+  border: 1px solid color-mix(in srgb, var(--jp-fg) 14%, transparent);
+  border-left: 3px solid var(--jp-mod-fg);
   border-radius: 8px;
   background: var(--jp-bg-2);
-  overflow: hidden;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14);
+  overflow: clip;
 }
+.file-card.file-status-A,
+.file-card.file-status-U { border-left-color: var(--jp-add-fg); }
+.file-card.file-status-D { border-left-color: var(--jp-del-fg); }
+.file-card.file-status-R { border-left-color: var(--jp-accent); }
 .file-card.is-deleted {
   opacity: 0.78;
 }
 .file-head {
-  position: relative;
+  position: sticky;
+  top: 0;
+  z-index: 6;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 34px;
+  min-height: 35px;
   padding: 5px 8px 5px 7px;
-  border-bottom: 1px solid var(--jp-border);
+  background: color-mix(in srgb, var(--jp-bg-3) 76%, var(--jp-bg-2));
+  border-bottom: 1px solid color-mix(in srgb, var(--jp-fg) 13%, transparent);
   cursor: pointer;
   user-select: none;
   transition: background 0.1s;
 }
+.shell.has-dock .file-head {
+  top: 28px;
+}
 .file-head:hover {
-  background: color-mix(in srgb, var(--jp-bg-3) 35%, var(--jp-bg-2));
+  background: var(--jp-bg-3);
 }
 .file-card.is-collapsed .file-head {
   border-bottom: none;
@@ -552,6 +613,27 @@ html, body {
   gap: 4px;
   flex-shrink: 0;
 }
+.quick-diff-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 19px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--jp-border);
+  background: color-mix(in srgb, var(--jp-bg) 75%, transparent);
+  color: var(--jp-fg-2);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.12s;
+}
+.quick-diff-btn:hover {
+  border-color: var(--jp-accent);
+  color: var(--jp-accent);
+  background: var(--jp-accent-bg);
+}
 .quick-jump-icon {
   display: inline-flex;
   align-items: center;
@@ -580,13 +662,13 @@ html, body {
   align-items: center;
   gap: 2px;
   padding: 0 7px 0 22px;
-  background: linear-gradient(90deg, transparent 0%, var(--jp-bg-2) 20px);
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--jp-bg-3) 76%, var(--jp-bg-2)) 20px);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
 }
 .file-head:hover .file-hover-actions {
-  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--jp-bg-3) 35%, var(--jp-bg-2)) 20px);
+  background: linear-gradient(90deg, transparent 0%, var(--jp-bg-3) 20px);
 }
 .file-head:hover .file-hover-actions,
 .file-head:focus-within .file-hover-actions,
@@ -1661,6 +1743,168 @@ html, body {
   font-size: 10px;
   color: var(--jp-fg-2);
   border-top: 1px solid color-mix(in srgb, var(--jp-border) 60%, transparent);
+}
+
+/* Auto-hiding Sticky Top Chrome Dock (collapses on scroll, overlays on hover with zero scroll shift) */
+.chrome-spacer {
+  height: 0;
+  flex-shrink: 0;
+}
+.chrome-dock {
+  display: flex;
+  flex-direction: column;
+}
+.dock-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.dock-peek {
+  display: none;
+}
+.chrome-dock.is-docked {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 40;
+}
+.chrome-dock.is-docked:not(.is-revealed) .dock-body {
+  display: none;
+}
+.chrome-dock.is-docked:not(.is-revealed) .dock-peek {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px;
+  background: color-mix(in srgb, var(--jp-bg-2) 92%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--jp-border);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+  cursor: pointer;
+  user-select: none;
+}
+.chrome-dock.is-docked.is-revealed .dock-peek {
+  display: none;
+}
+.chrome-dock.is-docked.is-revealed .dock-body {
+  display: flex;
+  padding: 8px 10px 10px;
+  background: var(--jp-bg);
+  border-bottom: 1px solid color-mix(in srgb, var(--jp-fg) 16%, transparent);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+}
+.dock-peek-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  font-size: 11px;
+}
+.dock-peek-ide {
+  font-weight: 650;
+  color: var(--jp-fg);
+  flex-shrink: 0;
+}
+.dock-peek-sep {
+  color: var(--jp-fg-2);
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+.dock-peek-target {
+  font-family: var(--jp-mono);
+  font-size: 10.5px;
+  color: var(--jp-fg-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dock-peek-scope {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 0.5px 5px;
+  border-radius: 999px;
+  background: var(--jp-accent-bg);
+  color: var(--jp-accent);
+  font-weight: 600;
+}
+.dock-peek-chevron {
+  font-size: 10px;
+  color: var(--jp-fg-2);
+  flex-shrink: 0;
+}
+
+/* Top-level Multi-Project Folder Tabs (only rendered when >= 2 project groups exist) */
+.project-tabs {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--jp-bg-2);
+  border: 1px solid var(--jp-border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.project-tabs::-webkit-scrollbar {
+  display: none;
+}
+.project-tab {
+  flex: 1 1 0;
+  min-width: 68px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--jp-fg-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  overflow: hidden;
+  transition: all 0.12s;
+}
+.project-tab.is-other {
+  flex: 0 0 auto;
+  min-width: 52px;
+  padding: 4px 8px;
+}
+.project-tab:hover {
+  color: var(--jp-fg);
+}
+.project-tab.active {
+  background: var(--jp-bg);
+  color: var(--jp-fg);
+  border-color: var(--jp-border);
+  font-weight: 650;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.project-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-tab-count {
+  flex-shrink: 0;
+  font-family: var(--jp-mono);
+  font-size: 10px;
+  padding: 0 4.5px;
+  border-radius: 999px;
+  background: var(--jp-bg-3);
+  color: var(--jp-fg-2);
+}
+.project-tab.active .project-tab-count {
+  background: var(--jp-accent-bg);
+  color: var(--jp-accent);
 }
 
 /* v2.1 Single-Select Target Switcher & Concise 2-Line Storage Cap */

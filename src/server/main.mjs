@@ -3,7 +3,17 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { analyzeWorkspaceDiff, getSingleFileDiff } from './diff-engine.mjs';
-import { detectIdes, invalidateIdeCache, isExecutable, jumpToIde, openDiffInIde, recommendIdeForWorkspace } from './ide-manager.mjs';
+import {
+  detectIdes,
+  detectOpenWorkspacesByIde,
+  invalidateIdeCache,
+  isExecutable,
+  jumpToIde,
+  matchOpenedIdeForWorkspace,
+  openAllDiffInIde,
+  openDiffInIde,
+  recommendIdeForWorkspace,
+} from './ide-manager.mjs';
 import { analyzeSymbolImpact, invalidateImpactCache } from './impact-analyzer.mjs';
 import { canonicalizePath } from './path-safety.mjs';
 import { loadAgentEditsState, loadPrefs, rememberWorkspaceIde, savePrefs } from './prefs-store.mjs';
@@ -109,7 +119,7 @@ app.api('/api/diff', async (data) => {
   const explicitTarget = requestedTarget || (requestedAnchor && requestedWs ? requestedWs : '');
   const turnParam = data.turn ? Number(data.turn) : null;
 
-  const convInfo = getConversationEditedPaths(convId);
+  const convInfo = getConversationEditedPaths(convId, { fallbackCwd: anchorWs });
   const agentTouchedSet = getAgentTouchedSet(agentState, convId, convInfo.paths);
   const orderedSessionPaths = convInfo.orderedPaths.length > 0
     ? convInfo.orderedPaths
@@ -146,12 +156,15 @@ app.api('/api/diff', async (data) => {
 
   const ideSig = ides.map((i) => `${i.id}:${i.installed ? 1 : 0}${i.running ? 1 : 0}`).join(',');
   const repoForSig = diff.workspace || wsCanon;
+  const openedWorkspacesByIde = await detectOpenWorkspacesByIde(ides);
+  const openedMatchForSig = matchOpenedIdeForWorkspace(ides, repoForSig, openedWorkspacesByIde, prefs.workspaceIde?.[repoForSig] || '');
+  const openedByIdeSig = openedMatchForSig?.ideId || '';
   const targetsSig = (targetDiscovery.targets || [])
-    .map((t) => `${t.root}:${t.branch}:${t.sessionCount}:${t.dirtyCount}`)
+    .map((t) => `${t.projectGroupId || ''}:${t.root}:${t.branch}:${t.sessionCount}:${t.dirtyCount}`)
     .join(';');
-  const rewindInfo = getRewindInfo(convId, repoForSig);
+  const rewindInfo = getRewindInfo(convId, repoForSig, [], { fallbackCwd: anchorWs });
   const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}`;
-  const combinedEtag = `${diff.etag || 'none'}|${repoForSig}|${targetsSig}|${ideSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.maxStorageMb || 64}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
+  const combinedEtag = `${diff.etag || 'none'}|${repoForSig}|${targetsSig}|${ideSig}|${openedByIdeSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.maxStorageMb || 64}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
 
   if (clientEtag && diff.unchanged && clientEtag === combinedEtag) {
     return {
@@ -180,6 +193,7 @@ app.api('/api/diff', async (data) => {
   const turnView = await buildTurnView(convId, repoRoot, turnParam, {
     previewLines: 60,
     inlinePreviewFiles: 6,
+    fallbackCwd: anchorWs,
   });
 
   const gitByAbs = new Map((fullDiff.files || []).map((f) => [f.absPath, f]));
@@ -198,6 +212,7 @@ app.api('/api/diff', async (data) => {
     const fallbackCards = await buildSessionFallbackFiles(convId, repoRoot, includedAbs, {
       previewLines: 60,
       inlinePreviewFiles: Math.max(0, 6 - sessionFiles.length),
+      fallbackCwd: anchorWs,
     });
     for (const card of fallbackCards) {
       sessionFiles.push(card);
@@ -205,8 +220,10 @@ app.api('/api/diff', async (data) => {
     }
   }
 
-  const recommendedIde = recommendIdeForWorkspace(ides, repoRoot, fullDiff.files || []);
   const savedIde = prefs.workspaceIde?.[repoRoot] || '';
+  const openedMatch = matchOpenedIdeForWorkspace(ides, repoRoot, openedWorkspacesByIde, savedIde);
+  const openedByIde = openedMatch?.ideId || '';
+  const recommendedIde = recommendIdeForWorkspace(ides, repoRoot, fullDiff.files || [], { openedWorkspacesByIde });
   const recentWorkspaces = [
     ...new Set([
       repoRoot,
@@ -224,10 +241,13 @@ app.api('/api/diff', async (data) => {
     latestSessionTargetRoot: targetDiscovery.latestSessionTargetRoot || '',
     hasMultipleProjects: Boolean(targetDiscovery.hasMultipleProjects),
     targets: targetDiscovery.targets || [],
+    projectGroups: targetDiscovery.projectGroups || [],
+    activeProjectGroupId: targetDiscovery.activeProjectGroupId || '',
     conversationId: convId,
     recentWorkspaces,
     ides,
     recommendedIde,
+    openedByIde,
     savedIde,
     prefs,
     diff: fullDiff,
@@ -297,11 +317,37 @@ app.api('/api/jump', async (data) => {
 app.api('/api/open-diff', async (data) => {
   const workspace = String(data.workspace || '').trim();
   const ide = String(data.ide || 'vscode').trim();
+  const convId = String(data.conversationId || app.config?.conversationId || '').trim();
+  const fallbackCwd = String(data.anchor || '').trim();
   const res = await openDiffInIde({
     ide,
     workspace,
     relPath: data.relPath,
     oldPath: data.oldPath || '',
+    scope: String(data.scope || 'git').trim(),
+    conversationId: convId,
+    turnNumber: data.turnNumber ? Number(data.turnNumber) : null,
+    fallbackCwd,
+  });
+  if (res.ok && workspace && ide && data.remember !== false) {
+    rememberWorkspaceIde(canonicalizePath(workspace), ide);
+  }
+  return res;
+}, 'POST');
+
+app.api('/api/open-all-diff', async (data) => {
+  const workspace = String(data.workspace || '').trim();
+  const ide = String(data.ide || 'vscode').trim();
+  const convId = String(data.conversationId || app.config?.conversationId || '').trim();
+  const fallbackCwd = String(data.anchor || '').trim();
+  const res = await openAllDiffInIde({
+    ide,
+    workspace,
+    scope: String(data.scope || 'git').trim(),
+    conversationId: convId,
+    turnNumber: data.turnNumber ? Number(data.turnNumber) : null,
+    fallbackCwd,
+    hideNoise: Boolean(data.hideNoise),
   });
   if (res.ok && workspace && ide && data.remember !== false) {
     rememberWorkspaceIde(canonicalizePath(workspace), ide);
@@ -368,9 +414,15 @@ app.api('/api/impact', async (data) => {
   });
 }, 'GET');
 
-// Background proactive storage janitor (3s after startup + every 30m, unref'd so process exit is never blocked)
+// Background proactive storage janitor:
+// - 3s after startup: also prunes records/snapshots belonging to deleted Antigravity sessions
+// - every 30m: quota/cache maintenance only (no repeated session-dir scanning)
 setTimeout(() => {
-  runStorageCleanup({ mode: 'auto' }).catch(() => {});
+  runStorageCleanup({
+    mode: 'auto',
+    pruneDeletedSessions: true,
+    activeConversationId: String(app.config?.conversationId || '').trim(),
+  }).catch(() => {});
 }, 3000).unref?.();
 setInterval(() => {
   runStorageCleanup({ mode: 'auto' }).catch(() => {});

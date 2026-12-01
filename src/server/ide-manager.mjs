@@ -1,11 +1,13 @@
 import { execFile, spawn } from 'node:child_process';
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { canonicalizePath, resolvePathInsideRoot } from './path-safety.mjs';
+import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.mjs';
 import { loadPrefs, resolveDataDir } from './prefs-store.mjs';
+import { resolveAllScopedFilesBeforeAfter, resolveScopedFileBeforeAfter } from './rewind-engine.mjs';
 import { isLinkedWorktreeRoot } from './worktree-discovery.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -15,15 +17,18 @@ const IS_LINUX = process.platform === 'linux';
 
 const CLI_CACHE_TTL_MS = 60_000;
 const PS_CACHE_TTL_MS = 4_000;
+const OPEN_WS_CACHE_TTL_MS = 4_000;
 const WIN_EXEC_EXTS = ['.exe', '.cmd', '.bat', '.com'];
 const WIN_EXEC_RE = /\.(?:exe|cmd|bat|com)$/i;
 
 let cliDiscoveryCache = null; // { ts, customSig, entries: Map<id, { cliPath, appPath, customInvalid }> }
 let psCache = null; // { ts, lines: string[] }
+let openWsCache = null; // { ts, runningSig, map: Map<ideId, string[]> }
 
 export function invalidateIdeCache() {
   cliDiscoveryCache = null;
   psCache = null;
+  openWsCache = null;
 }
 
 export function isExecutable(filePath) {
@@ -464,12 +469,314 @@ function pickPreferred(installed, candidates) {
   return '';
 }
 
-export function recommendIdeForWorkspace(ides, workspaceDir, changedFiles = []) {
+const JETBRAINS_CONFIG_PREFIXES = {
+  idea: ['IntelliJIdea', 'IdeaIC'],
+  webstorm: ['WebStorm'],
+  pycharm: ['PyCharm', 'PyCharmCE'],
+  goland: ['GoLand'],
+  clion: ['CLion'],
+  rustrover: ['RustRover'],
+  rider: ['Rider'],
+};
+
+const VSCODE_APP_DATA_DIRS = {
+  vscode: 'Code',
+  cursor: 'Cursor',
+  windsurf: 'Windsurf',
+};
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function fileUriToLocalPath(rawUri) {
+  if (!rawUri || typeof rawUri !== 'string') return '';
+  if (!rawUri.startsWith('file://')) return rawUri;
+  try {
+    return fileURLToPath(rawUri);
+  } catch {
+    try {
+      const stripped = decodeURIComponent(rawUri.replace(/^file:\/\//i, ''));
+      return IS_WIN && /^\/[A-Za-z]:/.test(stripped) ? stripped.slice(1) : stripped;
+    } catch {
+      return '';
+    }
+  }
+}
+
+export function parseJetBrainsRecentProjectsXml(xmlContent, homeDir = HOME) {
+  const opened = [];
+  const blocks = String(xmlContent || '').match(/<entry\s+key="[^"]+"[\s\S]*?<\/entry>/g) || [];
+  for (const block of blocks) {
+    if (!/\bopened="true"/.test(block)) continue;
+    const km = /<entry\s+key="([^"]+)"/.exec(block);
+    if (!km) continue;
+    const raw = decodeXmlEntities(km[1]).replace(/\$USER_HOME\$/g, homeDir);
+    if (raw) opened.push(canonicalizePath(raw));
+  }
+  return [...new Set(opened)];
+}
+
+export function parseVsCodeStorageJson(rawJson, { readFile = null } = {}) {
+  let parsed = null;
+  try {
+    parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+  } catch {
+    return [];
+  }
+  const ws = parsed?.windowsState;
+  if (!ws || typeof ws !== 'object') return [];
+  const windows = [];
+  if (ws.lastActiveWindow && typeof ws.lastActiveWindow === 'object') windows.push(ws.lastActiveWindow);
+  if (Array.isArray(ws.openedWindows)) {
+    for (const w of ws.openedWindows) {
+      if (w && typeof w === 'object') windows.push(w);
+    }
+  }
+  const out = [];
+  for (const w of windows) {
+    if (typeof w.folder === 'string' && w.folder) {
+      const p = fileUriToLocalPath(w.folder);
+      if (p) out.push(canonicalizePath(p));
+    }
+    const cfgUri = w.workspaceIdentifier?.configPath || (typeof w.workspace === 'string' ? w.workspace : '');
+    if (cfgUri) {
+      const cfgPath = fileUriToLocalPath(cfgUri);
+      if (cfgPath) {
+        const reader = readFile || ((fp) => (existsSync(fp) ? readFileSync(fp, 'utf-8') : ''));
+        try {
+          const wsRaw = reader(cfgPath);
+          const wsObj = wsRaw ? JSON.parse(wsRaw) : null;
+          if (Array.isArray(wsObj?.folders)) {
+            for (const f of wsObj.folders) {
+              if (typeof f?.path === 'string' && f.path) {
+                out.push(canonicalizePath(resolve(dirname(cfgPath), f.path)));
+              }
+            }
+          }
+        } catch {
+          // ignore malformed .code-workspace
+        }
+      }
+    }
+  }
+  return [...new Set(out)];
+}
+
+function getJetBrainsConfigRoots() {
+  if (IS_MAC) return [join(HOME, 'Library/Application Support/JetBrains')];
+  if (IS_WIN) {
+    const appData = process.env.APPDATA || join(HOME, 'AppData', 'Roaming');
+    return [join(appData, 'JetBrains')];
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || join(HOME, '.config');
+  return [join(xdg, 'JetBrains')];
+}
+
+function readJetBrainsOpenedProjects(ideId) {
+  const prefixes = JETBRAINS_CONFIG_PREFIXES[ideId];
+  if (!prefixes?.length) return [];
+  let latestXmlPath = '';
+  let latestMtime = 0;
+
+  for (const root of getJetBrainsConfigRoots()) {
+    if (!existsSync(root)) continue;
+    let entries;
+    try {
+      entries = readdirSync(root);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (!prefixes.some((p) => name.startsWith(p))) continue;
+      const xmlPath = join(root, name, 'options', 'recentProjects.xml');
+      try {
+        const st = statSync(xmlPath);
+        if (st.isFile() && st.mtimeMs > latestMtime) {
+          latestMtime = st.mtimeMs;
+          latestXmlPath = xmlPath;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  if (!latestXmlPath) return [];
+  try {
+    return parseJetBrainsRecentProjectsXml(readFileSync(latestXmlPath, 'utf-8'), HOME);
+  } catch {
+    return [];
+  }
+}
+
+function readVsCodeOpenedProjects(ideId) {
+  const appDirName = VSCODE_APP_DATA_DIRS[ideId];
+  if (!appDirName) return [];
+  const base = IS_MAC
+    ? join(HOME, 'Library/Application Support', appDirName)
+    : (IS_WIN
+        ? join(process.env.APPDATA || join(HOME, 'AppData', 'Roaming'), appDirName)
+        : join(process.env.XDG_CONFIG_HOME || join(HOME, '.config'), appDirName));
+
+  for (const rel of ['User/globalStorage/storage.json', 'storage.json']) {
+    const p = join(base, rel);
+    if (!existsSync(p)) continue;
+    try {
+      const list = parseVsCodeStorageJson(readFileSync(p, 'utf-8'));
+      if (list.length > 0) return list;
+    } catch {
+      // ignore
+    }
+  }
+  return [];
+}
+
+async function readZedOpenedProjects() {
+  const candidates = IS_MAC
+    ? [join(HOME, 'Library/Application Support/Zed/db/0-stable/db.sqlite')]
+    : (IS_WIN
+        ? [join(LOCAL_APP_DATA, 'Zed', 'db', '0-stable', 'db.sqlite')]
+        : [join(process.env.XDG_DATA_HOME || join(HOME, '.local/share'), 'zed/db/0-stable/db.sqlite')]);
+
+  const dbPath = candidates.find((p) => existsSync(p));
+  if (!dbPath) return [];
+
+  const sql = `SELECT paths FROM workspaces WHERE session_id = (SELECT session_id FROM workspaces WHERE session_id IS NOT NULL AND window_id IS NOT NULL ORDER BY timestamp DESC LIMIT 1) AND window_id IS NOT NULL;`;
+  try {
+    const { stdout } = await execFileAsync('sqlite3', ['-readonly', '-noheader', dbPath, sql], {
+      timeout: 1500,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    const paths = [];
+    for (const rawLine of String(stdout || '').split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      paths.push(canonicalizePath(trimmed));
+    }
+    return [...new Set(paths)];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Inspects currently RUNNING IDEs to discover which workspace folders each IDE currently has open.
+ * Never scans closed IDEs so stale historical entries cannot hijack routing.
+ */
+export async function detectOpenWorkspacesByIde(ides = [], { forceRefresh = false } = {}) {
+  const runningIds = (ides || []).filter((i) => i.installed && i.running).map((i) => i.id);
+  const runningSig = runningIds.join(',');
+  const now = Date.now();
+  if (!forceRefresh && openWsCache && openWsCache.runningSig === runningSig && (now - openWsCache.ts) < OPEN_WS_CACHE_TTL_MS) {
+    return openWsCache.map;
+  }
+
+  const map = new Map();
+  await Promise.all(
+    runningIds.map(async (id) => {
+      try {
+        if (JETBRAINS_CONFIG_PREFIXES[id]) {
+          const list = readJetBrainsOpenedProjects(id);
+          if (list.length) map.set(id, list);
+        } else if (VSCODE_APP_DATA_DIRS[id]) {
+          const list = readVsCodeOpenedProjects(id);
+          if (list.length) map.set(id, list);
+        } else if (id === 'zed') {
+          const list = await readZedOpenedProjects();
+          if (list.length) map.set(id, list);
+        }
+      } catch {
+        // ignore per-IDE inspection failure
+      }
+    }),
+  );
+
+  openWsCache = { ts: now, runningSig, map };
+  return map;
+}
+
+export function scoreWorkspaceOpenMatch(workspaceDir, openedPaths = []) {
+  if (!workspaceDir || !Array.isArray(openedPaths) || openedPaths.length === 0) {
+    return { score: 0, specificity: 0 };
+  }
+  const wsCanon = canonicalizePath(workspaceDir);
+  let bestScore = 0;
+  let bestSpec = 0;
+
+  for (const raw of openedPaths) {
+    if (!raw) continue;
+    const p = canonicalizePath(raw);
+    if (p === wsCanon) {
+      return { score: 3, specificity: p.length };
+    }
+    const relWsInP = relative(p, wsCanon);
+    if (isStrictSubpath(relWsInP)) {
+      if (2 > bestScore || (bestScore === 2 && p.length > bestSpec)) {
+        bestScore = 2;
+        bestSpec = p.length;
+      }
+      continue;
+    }
+    const relPInWs = relative(wsCanon, p);
+    if (isStrictSubpath(relPInWs)) {
+      if (1 > bestScore || (bestScore === 1 && p.length > bestSpec)) {
+        bestScore = 1;
+        bestSpec = p.length;
+      }
+    }
+  }
+  return { score: bestScore, specificity: bestSpec };
+}
+
+export function matchOpenedIdeForWorkspace(ides = [], workspaceDir = '', openedWorkspacesByIde = null, savedIdeId = '') {
+  if (!workspaceDir || !openedWorkspacesByIde || typeof openedWorkspacesByIde.get !== 'function') {
+    return null;
+  }
+  const candidates = [];
+  for (const ide of ides) {
+    if (!ide?.installed || !ide?.running) continue;
+    const paths = openedWorkspacesByIde.get(ide.id);
+    if (!paths || paths.length === 0) continue;
+    const m = scoreWorkspaceOpenMatch(workspaceDir, paths);
+    if (m.score > 0) {
+      candidates.push({ ideId: ide.id, score: m.score, specificity: m.specificity });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    const aSaved = a.ideId === savedIdeId ? 1 : 0;
+    const bSaved = b.ideId === savedIdeId ? 1 : 0;
+    if (bSaved !== aSaved) return bSaved - aSaved;
+    return b.specificity - a.specificity;
+  });
+  return {
+    ideId: candidates[0].ideId,
+    score: candidates[0].score,
+    matchedIds: candidates.map((c) => c.ideId),
+  };
+}
+
+export function recommendIdeForWorkspace(ides, workspaceDir, changedFiles = [], { openedWorkspacesByIde = null } = {}) {
   const installed = ides.filter((i) => i.installed);
   if (installed.length === 0) return 'vscode';
 
   const prefs = loadPrefs();
   const saved = prefs.workspaceIde?.[canonicalizePath(workspaceDir)];
+
+  // Priority 1: Running IDE that currently has this workspace folder open (higher than saved preference!)
+  const openMatch = matchOpenedIdeForWorkspace(installed, workspaceDir, openedWorkspacesByIde, saved);
+  if (openMatch && installed.some((i) => i.id === openMatch.ideId)) {
+    return openMatch.ideId;
+  }
+
+  // Priority 2: User's remembered IDE for this workspace
   if (saved && installed.some((i) => i.id === saved)) {
     return saved;
   }
@@ -638,6 +945,30 @@ export function buildWindowsCmdInvocation(bin, args) {
   };
 }
 
+const HARMLESS_IDE_LOG_RE = [
+  /^WARNING:\s+package\s+jdk\.internal\./i,
+  /^WARNING:\s+(?:A terminally deprecated|Use --enable-native-access|Restricted methods|Please consider reporting|All illegal access)/i,
+  /^OpenJDK\s+64-Bit/i,
+  /ja-netfilter/i,
+  /^A javaagent framework/i,
+  /^={8,}$/,
+];
+
+export function cleanIdeProcessError(stdoutBuf, stderrBuf, exitCode, signal) {
+  const rawLines = `${stderrBuf || ''}\n${stdoutBuf || ''}`
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const meaningful = rawLines.filter((line) => !HARMLESS_IDE_LOG_RE.some((re) => re.test(line)));
+  const exitSuffix = exitCode !== null && exitCode !== undefined
+    ? ` (exit ${exitCode})`
+    : (signal ? ` (${signal})` : '');
+  if (meaningful.length > 0) {
+    return `${meaningful.slice(-3).join(' | ')}${exitSuffix}`;
+  }
+  return `进程退出码 ${exitCode ?? signal ?? 'unknown'}`;
+}
+
 function spawnIdeCommand(bin, args, cwd) {
   return new Promise((resolveResult) => {
     let spawnBin = bin;
@@ -656,17 +987,21 @@ function spawnIdeCommand(bin, args, cwd) {
     }
 
     let settled = false;
+    let stdoutBuf = '';
     let stderrBuf = '';
     const child = spawn(spawnBin, spawnArgs, {
       cwd,
       detached: !IS_WIN,
       windowsHide: true,
       ...(verbatim ? { windowsVerbatimArguments: true } : {}),
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    child.stdout?.on('data', (chunk) => {
+      if (stdoutBuf.length < 4000) stdoutBuf += chunk.toString('utf-8');
+    });
     child.stderr?.on('data', (chunk) => {
-      if (stderrBuf.length < 2000) stderrBuf += chunk.toString('utf-8');
+      if (stderrBuf.length < 4000) stderrBuf += chunk.toString('utf-8');
     });
 
     const finish = (res) => {
@@ -684,17 +1019,19 @@ function spawnIdeCommand(bin, args, cwd) {
       if (code === 0) {
         finish({ ok: true, exitCode: 0 });
       } else {
-        const detail = stderrBuf.trim().split('\n').slice(-4).join(' | ');
         finish({
           ok: false,
           exitCode: code,
           signal,
-          error: detail || `进程退出码 ${code ?? signal}`,
+          error: cleanIdeProcessError(stdoutBuf, stderrBuf, code, signal),
         });
       }
     });
 
     const timer = setTimeout(() => {
+      child.stdout?.removeAllListeners('data');
+      child.stdout?.resume();
+      child.stdout?.unref?.();
       child.stderr?.removeAllListeners('data');
       child.stderr?.resume();
       child.stderr?.unref?.();
@@ -717,7 +1054,7 @@ function getDiffCacheDir() {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
       try {
-        if (statSync(p).mtimeMs < cutoff) rmSync(p, { force: true });
+        if (statSync(p).mtimeMs < cutoff) rmSync(p, { recursive: true, force: true });
       } catch {
         // ignore
       }
@@ -825,12 +1162,16 @@ export async function jumpToIde({
     args.push(`${absFile}:${safeLine}:${safeCol}`);
   } else if (target.family === 'jetbrains') {
     const policy = jetbrainsProjectArg || prefs.jetbrainsProjectArg || 'auto';
-    // When developing inside a Git worktree (`.worktree/<branch>`), explicitly pass the worktree root
-    // in `auto` mode so JetBrains routes directly to the standalone Worktree IDE window!
+    // Pass workspace when cold-starting, in a linked worktree, OR when this folder is NOT already open in the running IDE
     const isWorktree = Boolean(workspace && isLinkedWorktreeRoot(workspace));
+    let isOpenInTarget = false;
+    if (policy === 'auto' && target.running && !isWorktree && workspace) {
+      const openedMap = await detectOpenWorkspacesByIde(ides);
+      isOpenInTarget = scoreWorkspaceOpenMatch(workspace, openedMap.get(target.id) || []).score > 0;
+    }
     const shouldPassWorkspace = (
       policy === 'always'
-      || (policy === 'auto' && (!target.running || isWorktree))
+      || (policy === 'auto' && (!target.running || isWorktree || !isOpenInTarget))
     ) && workspace && existsSync(workspace);
     if (shouldPassWorkspace) {
       args.push(resolve(workspace));
@@ -839,6 +1180,30 @@ export async function jumpToIde({
   }
 
   const run = await spawnIdeCommand(target.cliPath, args, safeCwd);
+
+  // Automatic URL-scheme fallback if JetBrains CLI fails transiently (e.g. IPC handshake failure)
+  if (!run.ok && target.family === 'jetbrains' && mode === 'cli' && target.urlScheme) {
+    const fallbackUrl = buildUrl(target, absFile, safeLine, safeCol);
+    if (fallbackUrl) {
+      try {
+        const urlRes = await openExternalUrl(fallbackUrl, safeCwd);
+        if (urlRes.ok) {
+          return {
+            ok: true,
+            ide: target.id,
+            ideName: target.name,
+            mode: 'url-fallback',
+            command: urlRes.command || fallbackUrl,
+            file: absFile,
+            line: safeLine,
+            column: safeCol,
+          };
+        }
+      } catch {
+        // return original CLI error
+      }
+    }
+  }
 
   return {
     ok: run.ok,
@@ -858,40 +1223,26 @@ export async function openDiffInIde({
   workspace,
   relPath,
   oldPath = '',
+  scope = 'git',
+  conversationId = '',
+  turnNumber = null,
+  fallbackCwd = '',
 }) {
   if (!workspace || typeof workspace !== 'string' || !relPath || typeof relPath !== 'string') {
     return { ok: false, error: '缺少 workspace 或 relPath 参数' };
   }
-  const wsDir = canonicalizePath(workspace);
-  if (!existsSync(wsDir)) {
-    return { ok: false, error: `工作区不存在: ${workspace}` };
-  }
 
-  let repoRoot = wsDir;
-  try {
-    const { stdout } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: wsDir, timeout: 4000 });
-    if (stdout.trim()) repoRoot = canonicalizePath(stdout.trim());
-  } catch {
-    // non-git fallback to wsDir
-  }
-
-  const checked = resolvePathInsideRoot(repoRoot, relPath, { allowMissing: true });
-  if (!checked.ok) {
-    return { ok: false, error: checked.error };
-  }
-  const safeRel = checked.relPath;
-  const candidateRight = checked.absPath;
-  let rightExists = false;
-  try {
-    if (existsSync(candidateRight)) {
-      const st = statSync(candidateRight);
-      if (st.isDirectory()) {
-        return { ok: false, error: `目标路径是目录，无法打开文件对比: ${safeRel}` };
-      }
-      rightExists = st.isFile();
-    }
-  } catch {
-    rightExists = false;
+  const resolved = await resolveScopedFileBeforeAfter({
+    workspace,
+    relPath,
+    oldPath,
+    scope,
+    conversationId,
+    turnNumber,
+    fallbackCwd,
+  });
+  if (!resolved.ok) {
+    return { ok: false, error: resolved.error };
   }
 
   const ides = await detectIdes();
@@ -900,47 +1251,24 @@ export async function openDiffInIde({
     return { ok: false, error: `未检测到已安装的 ${ide}` };
   }
 
-  const headCandidates = [safeRel];
-  if (oldPath && typeof oldPath === 'string' && oldPath !== safeRel) {
-    const checkedOld = resolvePathInsideRoot(repoRoot, oldPath, { allowMissing: true });
-    if (checkedOld.ok) headCandidates.push(checkedOld.relPath);
-  }
-
-  let baseContent = Buffer.alloc(0);
-  let headExists = false;
-  for (const gitRel of headCandidates) {
-    try {
-      const { stdout } = await execFileAsync('git', ['--literal-pathspecs', '-c', 'core.quotepath=false', 'show', `HEAD:${gitRel}`], {
-        cwd: repoRoot,
-        encoding: 'buffer',
-        maxBuffer: 10 * 1024 * 1024,
-        timeout: 5000,
-      });
-      baseContent = stdout;
-      headExists = true;
-      break;
-    } catch {
-      // try next candidate
-    }
-  }
-
-  if (!rightExists && !headExists) {
-    return { ok: false, error: `文件既不在工作区也不在 HEAD 中: ${safeRel}` };
-  }
-
+  const { repoRoot, relPath: safeRel, absPath: candidateRight } = resolved;
   const cacheDir = getDiffCacheDir();
-  const hash = createHash('sha1').update(`${repoRoot}:${safeRel}`).digest('hex').slice(0, 8);
+  const scopeTag = resolved.turnNumber ? `T${resolved.turnNumber}` : (resolved.scope || 'git');
+  const hash = createHash('sha1').update(`${repoRoot}:${safeRel}:${scopeTag}:${conversationId || ''}`).digest('hex').slice(0, 8);
   const safeBase = basename(safeRel).replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]/g, '_') || 'file';
-  const leftFile = join(cacheDir, `${headExists ? 'HEAD' : 'EMPTY'}-${hash}-${safeBase}`);
-  writeFileSync(leftFile, baseContent, { mode: 0o600 });
+
+  const leftTag = resolved.beforeExisted ? (resolved.leftTag || 'BEFORE') : 'EMPTY';
+  const leftFile = join(cacheDir, `${leftTag}-${hash}-${safeBase}`);
+  writeFileSync(leftFile, resolved.beforeExisted ? resolved.beforeBuf : Buffer.alloc(0), { mode: 0o600 });
 
   let rightFile = candidateRight;
-  if (!rightExists) {
-    rightFile = join(cacheDir, `DELETED-${hash}-${safeBase}`);
-    writeFileSync(rightFile, '', { encoding: 'utf-8', mode: 0o600 });
+  if (!resolved.canUseLiveRightFile || !resolved.afterExisted) {
+    const rightTag = resolved.afterExisted ? (resolved.rightTag || 'AFTER') : 'DELETED';
+    rightFile = join(cacheDir, `${rightTag}-${hash}-${safeBase}`);
+    writeFileSync(rightFile, resolved.afterExisted ? resolved.afterBuf : Buffer.alloc(0), { mode: 0o600 });
   }
 
-  const safeCwd = resolveSafeCwd([repoRoot, rightExists ? dirname(candidateRight) : repoRoot]);
+  const safeCwd = resolveSafeCwd([repoRoot, resolved.afterExisted ? dirname(candidateRight) : repoRoot]);
 
   if (target.family === 'custom') {
     const prefs = loadPrefs();
@@ -959,6 +1287,7 @@ export async function openDiffInIde({
       command: formatCmd(tokens[0], tokens.slice(1)),
       leftFile,
       rightFile,
+      source: resolved.source,
     };
   }
 
@@ -984,5 +1313,215 @@ export async function openDiffInIde({
     command: formatCmd(target.cliPath, args),
     leftFile,
     rightFile,
+    source: resolved.source,
+  };
+}
+
+function runGitNoIndexDiff(beforeDir, afterDir, cwd) {
+  return new Promise((resolveDiff) => {
+    execFile(
+      'git',
+      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--no-color', '--no-ext-diff', '--', beforeDir, afterDir],
+      { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 10000, encoding: 'utf-8' },
+      (err, stdout, stderr) => {
+        // `git diff --no-index` returns exit code 0 when identical, 1 when diffs exist, >1 on error
+        if (!err || err.code === 1) {
+          resolveDiff({ ok: true, stdout: stdout || '' });
+        } else {
+          resolveDiff({ ok: false, error: (stderr || err.message || '生成汇总 Diff 失败').trim() });
+        }
+      },
+    );
+  });
+}
+
+function normalizeNoIndexPatchHeaders(rawDiff, beforeDir, afterDir) {
+  const beforeSlash = beforeDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const afterSlash = afterDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const beforeNoLead = beforeSlash.replace(/^\/+/, '');
+  const afterNoLead = afterSlash.replace(/^\/+/, '');
+  const stripPrefixes = (line, side) => {
+    let out = line;
+    for (const p of [beforeNoLead, afterNoLead]) {
+      if (p) out = out.replace(`${side}/${p}/`, `${side}/`);
+    }
+    for (const p of [beforeSlash, afterSlash]) {
+      if (p) out = out.replace(`${side}${p}/`, `${side}/`);
+    }
+    return out;
+  };
+  return String(rawDiff || '')
+    .split('\n')
+    .map((line) => {
+      if (line.startsWith('diff --git ')) {
+        return stripPrefixes(stripPrefixes(line, 'a'), 'b');
+      }
+      if (line.startsWith('--- ')) {
+        return stripPrefixes(line, 'a');
+      }
+      if (line.startsWith('+++ ')) {
+        return stripPrefixes(line, 'b');
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+/**
+ * Opens ALL changed files in the active scope (`turn`, `session`, or `git`) in the external IDE:
+ * - JetBrains IDEs: native Directory Diff window (`idea diff <beforeDir> <afterDir>`) with file tree + side-by-side diff
+ * - VS Code / Cursor / Windsurf / Zed / Custom: unified multi-file `.diff` patch opened directly in the editor
+ */
+export async function openAllDiffInIde({
+  ide = 'vscode',
+  workspace,
+  scope = 'git',
+  conversationId = '',
+  turnNumber = null,
+  fallbackCwd = '',
+  hideNoise = false,
+}) {
+  if (!workspace || typeof workspace !== 'string') {
+    return { ok: false, error: '缺少 workspace 参数' };
+  }
+
+  const batch = await resolveAllScopedFilesBeforeAfter({
+    workspace,
+    scope,
+    conversationId,
+    turnNumber,
+    fallbackCwd,
+    hideNoise,
+  });
+  if (!batch.ok) {
+    return { ok: false, error: batch.error };
+  }
+
+  const ides = await detectIdes();
+  const target = ides.find((i) => i.id === ide);
+  if (!target || !target.installed) {
+    return { ok: false, error: `未检测到已安装的 ${ide}` };
+  }
+
+  const cacheDir = getDiffCacheDir();
+  const hash = createHash('sha1').update(`${batch.repoRoot}:${batch.label}:${Date.now()}`).digest('hex').slice(0, 8);
+  const batchRoot = join(cacheDir, `batch-${batch.label}-${hash}`);
+  const beforeDir = join(batchRoot, 'before');
+  const afterDir = join(batchRoot, 'after');
+  mkdirSync(beforeDir, { recursive: true, mode: 0o700 });
+  mkdirSync(afterDir, { recursive: true, mode: 0o700 });
+
+  for (const item of batch.files) {
+    const safeRel = item.relPath.replace(/\\/g, '/');
+    if (!isStrictSubpath(safeRel)) continue;
+    if (item.beforeExisted) {
+      const dest = join(beforeDir, safeRel);
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      writeFileSync(dest, item.beforeBuf, { mode: 0o600 });
+    }
+    if (item.afterExisted) {
+      const dest = join(afterDir, safeRel);
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      writeFileSync(dest, item.afterBuf, { mode: 0o600 });
+    }
+  }
+
+  const safeCwd = resolveSafeCwd([batch.repoRoot, cacheDir]);
+
+  // JetBrains natively supports directory-to-directory Diff with a full changed-file tree!
+  if (target.family === 'jetbrains' && target.cliPath) {
+    const args = ['diff', beforeDir, afterDir];
+    const run = await spawnIdeCommand(target.cliPath, args, safeCwd);
+    return {
+      ok: run.ok,
+      ...(run.error ? { error: run.error } : {}),
+      ide: target.id,
+      ideName: target.name,
+      mode: 'dir-diff',
+      command: formatCmd(target.cliPath, args),
+      fileCount: batch.files.length,
+      skippedCount: batch.skippedCount,
+      scope: batch.scope,
+      label: batch.label,
+    };
+  }
+
+  // VS Code / Cursor / Windsurf / Zed / Custom: generate a clean unified `.diff` patch across all changed files
+  const diffRes = await runGitNoIndexDiff(beforeDir, afterDir, safeCwd);
+  if (!diffRes.ok) {
+    return { ok: false, error: diffRes.error };
+  }
+  const normalizedPatch = normalizeNoIndexPatchHeaders(diffRes.stdout, beforeDir, afterDir);
+  if (!normalizedPatch.trim()) {
+    return { ok: false, error: '当前范围没有文本差异' };
+  }
+
+  const patchPath = join(batchRoot, `agy-diff-${batch.label}.diff`);
+  const finalPatch = normalizedPatch.endsWith('\n') ? normalizedPatch : `${normalizedPatch}\n`;
+  writeFileSync(patchPath, finalPatch, { encoding: 'utf-8', mode: 0o600 });
+
+  if (target.family === 'custom') {
+    const prefs = loadPrefs();
+    const tokens = tokenizeCommand(prefs.customIde.jumpCmd || '', {
+      filename: patchPath,
+      line: 1,
+      column: 1,
+      workspace: batch.repoRoot,
+    });
+    if (!tokens.length) return { ok: false, error: '自定义跳转命令为空' };
+    const run = await spawnIdeCommand(tokens[0], tokens.slice(1), safeCwd);
+    return {
+      ok: run.ok,
+      ...(run.error ? { error: run.error } : {}),
+      ide: target.id,
+      ideName: target.name,
+      mode: 'patch-file',
+      command: formatCmd(tokens[0], tokens.slice(1)),
+      fileCount: batch.files.length,
+      skippedCount: batch.skippedCount,
+      scope: batch.scope,
+      label: batch.label,
+      patchPath,
+    };
+  }
+
+  if (!target.cliPath) {
+    const url = buildUrl(target, patchPath, 1, 1);
+    if (!url) return { ok: false, error: `${target.name} 暂不支持打开批量 Diff` };
+    const urlRes = await openExternalUrl(url, safeCwd);
+    return {
+      ok: urlRes.ok,
+      ...(urlRes.error ? { error: urlRes.error } : {}),
+      ide: target.id,
+      ideName: target.name,
+      mode: 'patch-file',
+      command: urlRes.command || url,
+      fileCount: batch.files.length,
+      skippedCount: batch.skippedCount,
+      scope: batch.scope,
+      label: batch.label,
+      patchPath,
+    };
+  }
+
+  let openArgs = [patchPath];
+  if (target.family === 'vscode') {
+    openArgs = ['--goto', `${patchPath}:1:1`];
+  } else if (target.family === 'zed' || target.family === 'sublime') {
+    openArgs = [`${patchPath}:1:1`];
+  }
+  const run = await spawnIdeCommand(target.cliPath, openArgs, safeCwd);
+  return {
+    ok: run.ok,
+    ...(run.error ? { error: run.error } : {}),
+    ide: target.id,
+    ideName: target.name,
+    mode: 'patch-file',
+    command: formatCmd(target.cliPath, openArgs),
+    fileCount: batch.files.length,
+    skippedCount: batch.skippedCount,
+    scope: batch.scope,
+    label: batch.label,
+    patchPath,
   };
 }
