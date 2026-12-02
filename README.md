@@ -76,8 +76,8 @@ agy plugin install .
 Or build from source and install into `~/.gemini/config/plugins/agy-diff`:
 
 ```bash
-npm install
-npm run install-plugin
+pnpm install
+pnpm run install-plugin
 ```
 
 ---
@@ -122,11 +122,11 @@ Agy Diff automatically detects installed and currently running editors on your m
 ## Development
 
 ```bash
-npm install
-npm test            # Self-contained isolated test suite (zero host IDE or repo state assumptions)
-npm run build       # Rebuilds sidecars/diff_panel/ and syncs plugin.json version
-npm run validate    # Runs `agy plugin validate --strict .`
-npm run install-plugin
+pnpm install
+pnpm test           # Self-contained isolated test suite (zero host IDE or repo state assumptions)
+pnpm run build      # Rebuilds sidecars/diff_panel/ and syncs plugin.json version
+pnpm run validate   # Runs `agy plugin validate --strict .`
+pnpm run install-plugin
 ```
 
 ## License

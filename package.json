@@ -16,6 +16,7 @@
   "engines": {
     "node": ">=20"
   },
+  "packageManager": "pnpm@11.9.0",
   "description": "3-scope Shiki diff viewer, Turn Rewind time-machine, Tree-sitter AST call-impact analyzer & one-click external IDE jumper for Google Antigravity.",
   "keywords": [
     "antigravity",
@@ -36,6 +37,8 @@
     "validate": "agy plugin validate --strict ."
   },
   "dependencies": {
+    "@shikijs/langs": "^4.6.0",
+    "@shikijs/themes": "^4.6.0",
     "shiki": "^4.6.0",
     "tree-sitter-wasms": "^0.1.13",
     "web-tree-sitter": "^0.20.8"

@@ -74,8 +74,8 @@ agy plugin install .
 如需从源码重新构建并安装到 `~/.gemini/config/plugins/agy-diff`：
 
 ```bash
-npm install
-npm run install-plugin
+pnpm install
+pnpm run install-plugin
 ```
 
 ---
@@ -107,11 +107,11 @@ npm run install-plugin
 ## 开发与验证
 
 ```bash
-npm install
-npm test            # 全隔离自动化回归测试（不依赖本机已装 IDE 或脏工作区）
-npm run build       # 构建 sidecars/diff_panel/ 并同步 plugin.json 版本号
-npm run validate    # 执行 `agy plugin validate --strict .`
-npm run install-plugin
+pnpm install
+pnpm test           # 全隔离自动化回归测试（不依赖本机已装 IDE 或脏工作区）
+pnpm run build      # 构建 sidecars/diff_panel/ 并同步 plugin.json 版本号
+pnpm run validate   # 执行 `agy plugin validate --strict .`
+pnpm run install-plugin
 ```
 
 ## 开源协议
