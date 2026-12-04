@@ -3,7 +3,7 @@
   "args": ["main.mjs"],
   "restart_policy": "always",
   "display_name": "Agy Diff",
-  "description": "3-scope Shiki diff viewer, Turn Rewind time-machine & Tree-sitter AST call-impact analyzer (TS/JS/React, Python, Java, Kotlin, Go, Rust) with one-click jump & native Diff in VS Code, Cursor, Windsurf, Zed, JetBrains IDEs, and custom editors.",
+  "description": "3-scope Shiki diff viewer, Turn Rewind time-machine & inline Tree-sitter AST method headers (TS/JS/React, Python, Java, Kotlin, Go, Rust) with one-click jump, IDE stack-fit guard & native Diff in VS Code, Cursor, Windsurf, Zed, JetBrains IDEs, and custom editors.",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

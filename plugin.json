@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-diff",
   "displayName": "Agy Diff",
-  "version": "2.1.1",
-  "description": "3-scope Shiki diff viewer, Turn Rewind time-machine, Tree-sitter AST call-impact analyzer & one-click external IDE jumper for Antigravity.",
+  "version": "2.2.0",
+  "description": "3-scope Shiki diff viewer, Turn Rewind time-machine, inline Tree-sitter AST method headers & one-click external IDE jumper for Antigravity.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Agy Diff to review my current code changes in my IDE",

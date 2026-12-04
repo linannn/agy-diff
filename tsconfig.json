@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022"],
+    "types": ["node"]
+  },
+  "include": [
+    "src/shared/**/*.ts",
+    "src/server/**/*.ts",
+    "src/hooks/**/*.ts",
+    "src/types/server.d.ts",
+    "scripts/test-suite.ts",
+    "scripts/tests/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "sidecars",
+    "src/web"
+  ]
+}

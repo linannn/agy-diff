@@ -26,7 +26,7 @@ async function buildBundle() {
 
   // 1. Bundle frontend into classic minified IIFE (required for Antigravity sidecar iframe CSP/CORS)
   await esbuild.build({
-    entryPoints: [join(ROOT, 'src', 'web', 'app.js')],
+    entryPoints: [join(ROOT, 'src', 'web', 'app.ts')],
     bundle: true,
     format: 'iife',
     platform: 'browser',
@@ -37,7 +37,7 @@ async function buildBundle() {
 
   // 2. Bundle backend into single minified ESM file (keep sidecar_sdk external — injected by Antigravity runtime)
   await esbuild.build({
-    entryPoints: [join(ROOT, 'src', 'server', 'main.mjs')],
+    entryPoints: [join(ROOT, 'src', 'server', 'main.ts')],
     bundle: true,
     format: 'esm',
     platform: 'node',
@@ -48,6 +48,17 @@ async function buildBundle() {
     banner: {
       js: `import { createRequire as __createRequire } from 'node:module'; import { fileURLToPath as __fileURLToPath } from 'node:url'; import { dirname as __pathDirname } from 'node:path'; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __pathDirname(__filename);`,
     },
+  });
+
+  // 2b. Bundle hook script from TS source into standalone Node ESM artifact
+  await esbuild.build({
+    entryPoints: [join(ROOT, 'src', 'hooks', 'track-agent-edits.ts')],
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node20'],
+    minify: true,
+    outfile: join(ROOT, 'hooks', 'track-agent-edits.mjs'),
   });
 
   // 3. Copy static HTML, CSS, sidecar.json, package.json into root sidecars/diff_panel/

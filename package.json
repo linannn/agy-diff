@@ -1,6 +1,6 @@
 {
   "name": "agy-diff",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -17,7 +17,7 @@
     "node": ">=20"
   },
   "packageManager": "pnpm@11.9.0",
-  "description": "3-scope Shiki diff viewer, Turn Rewind time-machine, Tree-sitter AST call-impact analyzer & one-click external IDE jumper for Google Antigravity.",
+  "description": "3-scope Shiki diff viewer, Turn Rewind time-machine, inline Tree-sitter AST method headers & one-click external IDE jumper for Google Antigravity.",
   "keywords": [
     "antigravity",
     "antigravity-plugin",
@@ -33,7 +33,8 @@
   "scripts": {
     "build": "node scripts/build-and-install.mjs",
     "install-plugin": "node scripts/build-and-install.mjs --install",
-    "test": "node scripts/test-suite.mjs",
+    "typecheck": "tsc --noEmit && tsc -p src/web/tsconfig.json --noEmit",
+    "test": "tsx scripts/test-suite.ts",
     "validate": "agy plugin validate --strict ."
   },
   "dependencies": {
@@ -44,6 +45,9 @@
     "web-tree-sitter": "^0.20.8"
   },
   "devDependencies": {
-    "esbuild": "^0.28.2"
+    "@types/node": "^20.19.43",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
   }
 }
