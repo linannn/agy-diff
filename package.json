@@ -35,7 +35,7 @@
     "install-plugin": "node scripts/build-and-install.mjs --install",
     "typecheck": "tsc --noEmit && tsc -p src/web/tsconfig.json --noEmit",
     "test": "tsx scripts/test-suite.ts",
-    "validate": "agy plugin validate --strict ."
+    "validate": "node scripts/build-and-install.mjs --validate"
   },
   "dependencies": {
     "@shikijs/langs": "^4.6.0",

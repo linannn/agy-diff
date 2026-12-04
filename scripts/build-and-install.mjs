@@ -1,5 +1,6 @@
-import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -113,30 +114,29 @@ async function buildBundle() {
   console.log(`[build] built sidecars/diff_panel v${PKG_VERSION} with ${copiedCount} Tree-sitter WASM grammars`);
 }
 
-function installPlugin() {
-  mkdirSync(join(PLUGIN_DIR, 'assets'), { recursive: true });
-  mkdirSync(join(PLUGIN_DIR, 'hooks'), { recursive: true });
-  mkdirSync(join(PLUGIN_DIR, 'sidecars', 'diff_panel'), { recursive: true });
+function copyPluginBundle(destDir, { cleanStaleScreenshots = false } = {}) {
+  mkdirSync(join(destDir, 'assets'), { recursive: true });
+  mkdirSync(join(destDir, 'hooks'), { recursive: true });
+  mkdirSync(join(destDir, 'sidecars', 'diff_panel'), { recursive: true });
 
-  cpSync(join(ROOT, 'plugin.json'), join(PLUGIN_DIR, 'plugin.json'));
-  cpSync(join(ROOT, 'hooks.json'), join(PLUGIN_DIR, 'hooks.json'));
-  if (existsSync(join(ROOT, 'README.md'))) {
-    cpSync(join(ROOT, 'README.md'), join(PLUGIN_DIR, 'README.md'));
+  cpSync(join(ROOT, 'plugin.json'), join(destDir, 'plugin.json'));
+  cpSync(join(ROOT, 'hooks.json'), join(destDir, 'hooks.json'));
+  for (const doc of ['README.md', 'README.zh-CN.md', 'LICENSE']) {
+    const src = join(ROOT, doc);
+    if (existsSync(src)) {
+      cpSync(src, join(destDir, doc));
+    }
   }
-  if (existsSync(join(ROOT, 'README.zh-CN.md'))) {
-    cpSync(join(ROOT, 'README.zh-CN.md'), join(PLUGIN_DIR, 'README.zh-CN.md'));
-  }
-  if (existsSync(join(ROOT, 'LICENSE'))) {
-    cpSync(join(ROOT, 'LICENSE'), join(PLUGIN_DIR, 'LICENSE'));
-  }
-  cpSync(join(ROOT, 'assets', 'logo.svg'), join(PLUGIN_DIR, 'assets', 'logo.svg'));
+  cpSync(join(ROOT, 'assets', 'logo.svg'), join(destDir, 'assets', 'logo.svg'));
   if (existsSync(join(ROOT, 'assets', 'screenshots'))) {
-    const destShots = join(PLUGIN_DIR, 'assets', 'screenshots');
+    const destShots = join(destDir, 'assets', 'screenshots');
     mkdirSync(destShots, { recursive: true });
-    const srcShots = new Set(readdirSync(join(ROOT, 'assets', 'screenshots')));
-    for (const existing of readdirSync(destShots)) {
-      if (!srcShots.has(existing)) {
-        rmSync(join(destShots, existing), { force: true });
+    if (cleanStaleScreenshots) {
+      const srcShots = new Set(readdirSync(join(ROOT, 'assets', 'screenshots')));
+      for (const existing of readdirSync(destShots)) {
+        if (!srcShots.has(existing)) {
+          rmSync(join(destShots, existing), { force: true });
+        }
       }
     }
     cpSync(join(ROOT, 'assets', 'screenshots'), destShots, {
@@ -144,19 +144,42 @@ function installPlugin() {
       force: true,
     });
   }
-  cpSync(join(ROOT, 'hooks', 'track-agent-edits.mjs'), join(PLUGIN_DIR, 'hooks', 'track-agent-edits.mjs'));
+  cpSync(join(ROOT, 'hooks', 'track-agent-edits.mjs'), join(destDir, 'hooks', 'track-agent-edits.mjs'));
 
   // Copy built sidecar in-place into sidecars/diff_panel/ (NEVER rmSync the live dir,
   // or an already-running sidecar process keeps an unlinked cwd inode!)
-  cpSync(SIDECAR_OUT, join(PLUGIN_DIR, 'sidecars', 'diff_panel'), {
+  cpSync(SIDECAR_OUT, join(destDir, 'sidecars', 'diff_panel'), {
     recursive: true,
     force: true,
   });
+}
 
+function installPlugin() {
+  copyPluginBundle(PLUGIN_DIR, { cleanStaleScreenshots: true });
   console.log(`[install] installed plugin v${PKG_VERSION} to ${PLUGIN_DIR}`);
 }
 
-await buildBundle();
-if (process.argv.includes('--install')) {
-  installPlugin();
+function validatePlugin() {
+  const stageDir = mkdtempSync(join(tmpdir(), 'agy-diff-validate-'));
+  let exitCode = 0;
+  try {
+    copyPluginBundle(stageDir);
+    const res = process.platform === 'win32'
+      ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'agy', 'plugin', 'validate', '--strict', '.'], { cwd: stageDir, stdio: 'inherit' })
+      : spawnSync('agy', ['plugin', 'validate', '--strict', '.'], { cwd: stageDir, stdio: 'inherit' });
+    if (res.error) throw res.error;
+    exitCode = res.status ?? 1;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+  if (exitCode !== 0) process.exit(exitCode);
+}
+
+if (process.argv.includes('--validate')) {
+  validatePlugin();
+} else {
+  await buildBundle();
+  if (process.argv.includes('--install')) {
+    installPlugin();
+  }
 }
