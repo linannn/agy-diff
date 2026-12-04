@@ -9,7 +9,8 @@ const execFileAsync = promisify(execFile);
 
 export const MAX_DISCOVERED_WORKTREES = 24;
 export const OTHER_PROJECT_GROUP_ID = '__other__';
-const TARGETS_CACHE_TTL_MS = 2500;
+const TARGETS_CACHE_TTL_MS = 8000;
+const GIT_PROBE_CONCURRENCY = 6;
 const targetsCache = new Map<string, { ts: number; value: SessionTargetsDiscovery }>();
 
 const WORKTREE_CONTAINER_DIRS = [
@@ -116,6 +117,8 @@ export function isDirectMemberOfRoot(rootDir: string, absFilePath: string): bool
   if (/^worktrees?\//i.test(relPosix) && !existsSync(fileCanon) && existsSync(join(rootCanon, '.git', 'worktrees'))) {
     return false;
   }
+
+  if (hasGitMarker(fileCanon)) return false;
 
   let cur = dirname(fileCanon);
   while (cur !== rootCanon && cur !== dirname(cur)) {
@@ -293,8 +296,10 @@ async function quickProbeGitSummary(rootDir: string): Promise<{ branch: string; 
       if (!entry || entry.length < 4) continue;
       const x = entry[0];
       const y = entry[1];
-      const rel = entry.slice(3).replace(/\\/g, '/').replace(/\/+$/, '');
+      const rawRel = entry.slice(3).replace(/\\/g, '/');
       if (x === 'R' || x === 'C' || y === 'R' || y === 'C') i++;
+      if (rawRel.endsWith('/')) continue;
+      const rel = rawRel.replace(/\/+$/, '');
       if (nestedPrefixes.some((p) => rel === p || rel.startsWith(`${p}/`))) continue;
       dirtyCount++;
     }
@@ -363,8 +368,9 @@ export async function discoverSessionTargets({
     ? canonicalizePath(explicitTarget)
     : '';
 
+  const explicitKey = explicitCanon || (explicitTarget ? `missing:${explicitTarget}` : '');
   const sessionSig = orderedSessionPaths.slice(-20).join('|');
-  const cacheKey = `${anchorCanon}::${extraCanons.join(',')}::${explicitCanon}::${orderedSessionPaths.length}:${sessionSig}`;
+  const cacheKey = `${anchorCanon}::${extraCanons.join(',')}::${explicitKey}::${orderedSessionPaths.length}:${sessionSig}`;
   const now = Date.now();
   const cached = targetsCache.get(cacheKey);
   if (!skipCache && cached && (now - cached.ts) < TARGETS_CACHE_TTL_MS) {
@@ -614,11 +620,22 @@ export async function discoverSessionTargets({
     }
   }
 
-  // Probe lightweight Git branch & dirty file counts in parallel when multiple targets exist
+  // Probe lightweight Git branch & dirty file counts with bounded concurrency to avoid process spikes
   const targetList = [...targetMap.values()];
   if (targetList.length > 0) {
-    const summaries = await Promise.all(
-      targetList.map((t) => (hasGitMarker(t.root) ? quickProbeGitSummary(t.root) : Promise.resolve({ branch: '', dirtyCount: 0, activityMs: 0 }))),
+    const summaries = new Array<{ branch: string; dirtyCount: number; activityMs: number }>(targetList.length);
+    let cursor = 0;
+    const workerCount = Math.min(GIT_PROBE_CONCURRENCY, targetList.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (cursor < targetList.length) {
+          const idx = cursor++;
+          const t = targetList[idx];
+          summaries[idx] = hasGitMarker(t.root)
+            ? await quickProbeGitSummary(t.root)
+            : { branch: '', dirtyCount: 0, activityMs: 0 };
+        }
+      }),
     );
     for (let i = 0; i < targetList.length; i++) {
       const s = summaries[i];
@@ -744,7 +761,7 @@ export async function discoverSessionTargets({
   const activeProjectGroupId = targetMap.get(selectedRoot)?.projectGroupId || projectGroups[0]?.id || '';
 
   const value: SessionTargetsDiscovery = {
-    anchorRoot: mainRepoRoot || anchorCanon,
+    anchorRoot: anchorGitRoot || anchorCanon,
     selectedRoot,
     latestSessionTargetRoot,
     hasMultipleProjects,

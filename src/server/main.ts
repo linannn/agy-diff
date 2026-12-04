@@ -4,7 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { pickRecommendedIdeForStacks } from '../shared/ide-fit.ts';
 import type { AgentEditsState, ApiDiffResponse, DiffFileCard, SavePrefsResult, WorkspaceDiffResult } from '../shared/types.ts';
-import { analyzeWorkspaceDiff, getSingleFileDiff } from './diff-engine.ts';
+import { handleFileDiffRequest, handleRewindRequest } from './api-handlers.ts';
+import { analyzeWorkspaceDiff } from './diff-engine.ts';
 import { openAllDiffInIde, openDiffInIde } from './ide-diff-launcher.ts';
 import {
   detectIdes,
@@ -17,14 +18,12 @@ import {
 import { detectOpenWorkspacesByIde, matchOpenedIdeForWorkspace } from './ide-workspace-detector.ts';
 import { canonicalizePath } from './path-safety.ts';
 import { loadAgentEditsState, loadPrefs, rememberWorkspaceIde, savePrefs } from './prefs-store.ts';
-import { getRewindInfo, rewindChanges, undoRewind } from './rewind-engine.ts';
+import { getRewindInfo, undoRewind } from './rewind-engine.ts';
 import { getStorageStats, runStorageCleanup } from './storage-manager.ts';
 import {
   buildSessionFallbackFiles,
   buildTurnView,
   getConversationEditedPaths,
-  getSessionSingleFileDiff,
-  getTurnSingleFileDiff,
 } from './transcript-tracker.ts';
 import { discoverSessionTargets, invalidateWorktreeDiscoveryCache } from './worktree-discovery.ts';
 
@@ -166,11 +165,11 @@ app.api('/api/diff', async (data): Promise<ApiDiffResponse> => {
   const targetsSig = (targetDiscovery.targets || [])
     .map((t) => `${t.projectGroupId || ''}:${t.root}:${t.branch}:${t.sessionCount}:${t.dirtyCount}`)
     .join(';');
-  const rewindInfo = getRewindInfo(convId, repoForSig, [], { fallbackCwd: anchorWs });
+  const rewindInfo = getRewindInfo(convId, repoForSig, { fallbackCwd: anchorWs });
   const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}`;
   const combinedEtag = `${diff.etag || 'none'}|${repoForSig}|${targetsSig}|${ideSig}|${openedByIdeSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.maxStorageMb || 64}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
 
-  if (clientEtag && diff.unchanged && clientEtag === combinedEtag) {
+  if (clientEtag && (diff.unchanged || !diff.isGitRepo) && clientEtag === combinedEtag) {
     return {
       unchanged: true,
       etag: combinedEtag,
@@ -271,37 +270,11 @@ app.api('/api/diff', async (data): Promise<ApiDiffResponse> => {
 }, 'GET');
 
 app.api('/api/file-diff', async (data) => {
-  const workspace = String(data.workspace || '').trim();
-  const relPath = String(data.path || '').trim();
-  const oldPath = String(data.oldPath || '').trim();
-  const scope = String(data.scope || 'git').trim();
-  const convId = String(data.conversationId || app.config?.conversationId || '').trim();
-  const turnParam = data.turn ? Number(data.turn) : null;
-  const full = data.full === '1' || data.full === 'true';
-
-  // Enforce BOTH workspace and path BEFORE any scope handler!
-  if (!workspace || !relPath) {
-    return jsonError('缺少 workspace 或 path 参数', 400);
+  const dispatched = await handleFileDiffRequest(data, app.config?.conversationId || '');
+  if (dispatched.status !== 200) {
+    return jsonError(dispatched.body.error, dispatched.status);
   }
-
-  if (scope === 'turn' && convId) {
-    const turnDiff = await getTurnSingleFileDiff(convId, workspace, relPath, turnParam, { full });
-    if (turnDiff) return turnDiff;
-  }
-
-  const gitResult = await getSingleFileDiff(workspace, relPath, { full, oldPath });
-
-  // Block traversal / invalid path BEFORE any session fallback!
-  if (!gitResult.ok && /路径越界|无效/.test(gitResult.error || '')) {
-    return jsonError(gitResult.error || '路径越界', 400);
-  }
-
-  if (scope === 'session' && convId && (!gitResult.ok || !gitResult.hunks?.length)) {
-    const sessionDiff = await getSessionSingleFileDiff(convId, workspace, relPath, { full });
-    if (sessionDiff) return sessionDiff;
-  }
-
-  return gitResult;
+  return dispatched.body;
 }, 'GET');
 
 app.api('/api/jump', async (data) => {
@@ -381,18 +354,13 @@ app.api('/api/storage', async () => getStorageStats(), 'GET');
 app.api('/api/storage-clean', async () => runStorageCleanup({ mode: 'manual' }), 'POST');
 
 app.api('/api/rewind', async (data) => {
+  const dispatched = await handleRewindRequest(data, app.config?.conversationId || '');
+  if (dispatched.status !== 200) {
+    return jsonError(dispatched.body.error, dispatched.status);
+  }
   const workspace = String(data.workspace || '').trim();
-  if (!workspace) return jsonError('缺少 workspace 参数', 400);
-  const convId = String(data.conversationId || app.config?.conversationId || '').trim();
-  const res = await rewindChanges({
-    workspace,
-    scope: String(data.scope || 'turn').trim(),
-    conversationId: convId,
-    turnNumber: data.turnNumber ? Number(data.turnNumber) : null,
-    relPath: String(data.relPath || '').trim(),
-  });
-  if (res.ok) invalidateWorkspaceCaches(workspace);
-  return res;
+  if (dispatched.body.ok && workspace) invalidateWorkspaceCaches(workspace);
+  return dispatched.body;
 }, 'POST');
 
 app.api('/api/rewind-undo', async (data) => {

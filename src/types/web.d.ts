@@ -24,6 +24,7 @@ export interface SidecarBridge {
 }
 
 declare global {
+  const __AGY_DIFF_VERSION__: string | undefined;
   interface Window {
     sidecar?: SidecarBridge;
   }

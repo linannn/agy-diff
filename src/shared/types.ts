@@ -137,6 +137,7 @@ export interface DiffFileCard {
   lang?: string;
   isDeleted?: boolean;
   isGenerated?: boolean;
+  committedFallback?: boolean;
   touchedByAgent?: boolean;
   methods?: ChangedMethodSummary[];
   previewDiff?: FileDiffPayload | null;
@@ -213,7 +214,6 @@ export interface RewindInfo {
   etag: string;
   turnSnapshots: Record<number, TurnSnapshotSummary>;
   lastUndo: UndoSummary | null;
-  knownTurns?: number;
 }
 
 export interface RewindFileAction {

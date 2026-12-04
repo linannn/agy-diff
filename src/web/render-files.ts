@@ -1,11 +1,9 @@
 import type {
   DetectedIde,
   DiffFileCard,
-  DiffHunk,
-  DiffLine,
   DiffScope,
-  DisplaySymbol,
 } from '../shared/types.ts';
+import { splitHunkIntoSections, type DiffSection } from '../shared/web-pure.ts';
 import {
   IS_MAC_UI,
   cardKey,
@@ -47,70 +45,7 @@ function renderCommentBox(): string {
   </div>`;
 }
 
-function formatHunkFallback(h: DiffHunk): string {
-  const lines = h.lines || [];
-  const newLines = lines.map((l) => l.newLine).filter((n): n is number => typeof n === 'number');
-  const start = newLines.length ? newLines[0] : (h.newStart || 1);
-  const end = newLines.length ? newLines[newLines.length - 1] : start;
-  const range = end > start ? `L${start}–${end}` : `L${start}`;
-  const ctx = String(h.header || '').replace(/^@@[^@]*@@\s*/, '').trim();
-  return ctx ? `${range} · ${ctx}` : range;
-}
-
-interface DiffSection {
-  secKey: string;
-  kind: 'symbol' | 'divider' | 'range';
-  symbol: DisplaySymbol | null;
-  rangeLabel: string;
-  jumpLine: number;
-  lines: Array<{ line: DiffLine; lineIdx: number }>;
-  added: number;
-  removed: number;
-}
-
-function splitHunkIntoSections(scope: DiffScope, f: DiffFileCard, h: DiffHunk, hunkIdx: number): DiffSection[] {
-  const baseKey = cardKey(scope, f.path);
-  const sections: DiffSection[] = [];
-  const rawLines = h.lines || [];
-
-  let current: DiffSection = {
-    secKey: `${baseKey}::${hunkIdx}:0`,
-    kind: h.symbol ? 'symbol' : 'range',
-    symbol: h.symbol || null,
-    rangeLabel: formatHunkFallback(h),
-    jumpLine: h.symbol ? h.symbol.jumpLine : (h.newStart || 1),
-    lines: [],
-    added: 0,
-    removed: 0,
-  };
-
-  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
-    const l = rawLines[lineIdx];
-    if (l.methodDivider) {
-      if (current.lines.length > 0) sections.push(current);
-      const nextIdx = sections.length + 1;
-      current = {
-        secKey: `${baseKey}::${hunkIdx}:${nextIdx}`,
-        kind: 'divider',
-        symbol: l.methodDivider,
-        rangeLabel: '',
-        jumpLine: l.methodDivider.jumpLine,
-        lines: [],
-        added: 0,
-        removed: 0,
-      };
-    }
-    current.lines.push({ line: l, lineIdx });
-    if (l.type === 'add') current.added++;
-    else if (l.type === 'del') current.removed++;
-  }
-  if (current.lines.length > 0 || sections.length === 0) {
-    sections.push(current);
-  }
-  return sections;
-}
-
-function renderSectionHeader(sec: DiffSection, f: DiffFileCard, fileName: string, isCollapsed: boolean): string {
+function renderSectionHeader(sec: DiffSection, f: DiffFileCard, isCollapsed: boolean): string {
   const foldedStatsHtml = isCollapsed
     ? `<span class="sec-folded-stats">${sec.added ? `<span class="add">+${sec.added}</span>` : ''}${sec.removed ? `<span class="del">-${sec.removed}</span>` : ''}${!sec.added && !sec.removed ? `<span>${esc(t('sectionCollapsedLines', { n: sec.lines.length }))}</span>` : ''}</span>`
     : '';
@@ -119,12 +54,11 @@ function renderSectionHeader(sec: DiffSection, f: DiffFileCard, fileName: string
     const sym = sec.symbol;
     const symIcon = sym.kind === 'constructor' ? 'ⓒ' : (sym.kind === 'class' ? '◇' : 'ƒ');
     const symKindCls = sym.kind === 'constructor' ? 'sym-ctor' : (sym.kind === 'class' ? 'sym-cls' : 'sym-fn');
-    const shortLabel = sym.displayClass ? `${sym.displayClass}.${sym.name}` : sym.name;
     const paramsStr = sym.kind !== 'class' ? `(${sym.params || ''})` : '';
     const headCls = sec.kind === 'divider' ? 'method-divider is-symbol' : 'hunk-head is-symbol';
     const jumpBtnHtml = f.isDeleted
       ? `<span class="line-jump-pill is-static">L${sym.jumpLine}</span>`
-      : `<button class="line-jump-btn" data-jump-file="${esc(f.absPath)}" data-jump-line="${sym.jumpLine}" data-jump-label="${esc(shortLabel)}()" title="${esc(t('clickJumpLine', { line: sym.jumpLine }))}"><span>L${sym.jumpLine}</span><span class="line-jump-arrow" aria-hidden="true">→</span></button>`;
+      : `<button class="line-jump-btn" data-jump-file="${esc(f.absPath)}" data-jump-line="${sym.jumpLine}" title="${esc(t('clickJumpLine', { line: sym.jumpLine }))}"><span>L${sym.jumpLine}</span><span class="line-jump-arrow" aria-hidden="true">→</span></button>`;
 
     return `<div class="${headCls} ${isCollapsed ? 'is-collapsed' : ''}" data-toggle-section="${esc(sec.secKey)}" title="${esc(t('toggleSectionTitle'))}">
       <span class="hunk-sym-left">
@@ -141,7 +75,7 @@ function renderSectionHeader(sec: DiffSection, f: DiffFileCard, fileName: string
 
   const rangeJumpBtn = f.isDeleted
     ? ''
-    : `<button class="line-jump-btn is-subtle" data-jump-file="${esc(f.absPath)}" data-jump-line="${sec.jumpLine}" data-jump-label="${esc(fileName)}:L${sec.jumpLine}" title="${esc(t('clickJumpLine', { line: sec.jumpLine }))}"><span>L${sec.jumpLine}</span><span class="line-jump-arrow" aria-hidden="true">→</span></button>`;
+    : `<button class="line-jump-btn is-subtle" data-jump-file="${esc(f.absPath)}" data-jump-line="${sec.jumpLine}" title="${esc(t('clickJumpLine', { line: sec.jumpLine }))}"><span>L${sec.jumpLine}</span><span class="line-jump-arrow" aria-hidden="true">→</span></button>`;
 
   return `<div class="hunk-head is-range ${isCollapsed ? 'is-collapsed' : ''}" data-toggle-section="${esc(sec.secKey)}" title="${esc(t('toggleSectionTitle'))}">
     <span class="hunk-range-wrap">
@@ -171,11 +105,12 @@ function renderExpandedDiff(scope: DiffScope, f: DiffFileCard, fileName: string,
     return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">${esc(t('noTextDiff'))}</div></div>`;
   }
 
+  const baseKey = cardKey(scope, f.path);
   const hunksHtml = cached.hunks.map((h, hunkIdx) => {
-    const sections = splitHunkIntoSections(scope, f, h, hunkIdx);
+    const sections = splitHunkIntoSections(baseKey, h, hunkIdx);
     return sections.map((sec) => {
       const isSecCollapsed = state.collapsedSections.has(sec.secKey);
-      const headerHtml = renderSectionHeader(sec, f, fileName, isSecCollapsed);
+      const headerHtml = renderSectionHeader(sec, f, isSecCollapsed);
       if (isSecCollapsed) return headerHtml;
 
       const linesHtml = sec.lines.map(({ line: l, lineIdx }) => {
@@ -188,7 +123,7 @@ function renderExpandedDiff(scope: DiffScope, f: DiffFileCard, fileName: string,
         const delOpensDiff = l.type === 'del' && Boolean(selectedIdeObj?.supportsNativeDiff);
         const lineClickAttr = delOpensDiff
           ? `data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}"`
-          : (f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${targetLine}" data-jump-label="${esc(lineLabel)}"`);
+          : (f.isDeleted ? '' : `data-jump-file="${esc(f.absPath)}" data-jump-line="${targetLine}"`);
         const lineTip = delOpensDiff && selectedIdeObj
           ? t('clickDelDiffTip', { ide: selectedIdeObj.shortName || selectedIdeObj.name })
           : (f.isDeleted ? t('deletedFileTip') : t('clickJumpLine', { line: targetLine }));
@@ -249,7 +184,7 @@ function renderDiffView(scopeInfo: ActiveScopeInfo, files: DiffFileCard[], selec
     const badge = formatStatusBadge(f.status);
 
     const statusStr = String(f.status || 'M').trim();
-    const isNewForGitRewind = statusStr === '??' || statusStr === 'A' || statusStr.startsWith('A');
+    const isNewForGitRewind = !f.committedFallback && (statusStr === '??' || statusStr === 'A' || statusStr.startsWith('A'));
     const isRenamedForGitRewind = statusStr.includes('R');
     const rewindTip = scopeInfo.scope === 'turn'
       ? t('rewindFileTipTurn')
@@ -260,7 +195,7 @@ function renderDiffView(scopeInfo: ActiveScopeInfo, files: DiffFileCard[], selec
     const isMenuOpen = state.openMenuPath === f.path;
 
     const openFileBtnHtml = !f.isDeleted
-      ? `<button class="file-btn primary" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" data-jump-label="${esc(name)}:L${f.firstChangedLine}" title="${esc(t('openBtnTitle', { ide: selectedIdeObj?.name || 'IDE' }))}">${ICON_OPEN}<span>${esc(t('openBtn'))}</span></button>`
+      ? `<button class="file-btn primary" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" title="${esc(t('openBtnTitle', { ide: selectedIdeObj?.name || 'IDE' }))}">${ICON_OPEN}<span>${esc(t('openBtn'))}</span></button>`
       : '';
 
     const diffFileBtnHtml = selectedIdeObj?.supportsNativeDiff
@@ -332,7 +267,8 @@ function renderDiffView(scopeInfo: ActiveScopeInfo, files: DiffFileCard[], selec
     ? `<div class="hint" style="padding:4px 6px;margin-bottom:6px;border-radius:6px;background:var(--jp-bg-2);border:1px solid var(--jp-border)">${esc(t('largeBanner'))}</div>`
     : '';
 
-  const noiseToggleHtml = scopeInfo.scope === 'git' && scopeInfo.hiddenNoiseCount > 0 && !isFiltered
+  const gitCodeFilesCount = state.data?.diff?.codeFilesCount || 0;
+  const noiseToggleHtml = scopeInfo.scope === 'git' && gitCodeFilesCount > 0 && scopeInfo.hiddenNoiseCount > 0 && !isFiltered
     ? `<button class="noise-link" id="btn-hide-noise" title="${esc(t('noiseToggleTitle'))}">${esc(state.hideNoise ? t('noiseHiddenText', { n: scopeInfo.hiddenNoiseCount }) : t('noiseShownText', { n: scopeInfo.hiddenNoiseCount }))}</button>`
     : '';
 

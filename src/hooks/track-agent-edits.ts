@@ -2,14 +2,11 @@
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -20,6 +17,16 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { AgentEditEntry } from '../shared/types.ts';
+import { canonicalizePath, isStrictSubpath } from '../server/path-safety.ts';
+import {
+  atomicWriteJson as sharedAtomicWriteJson,
+  buildLiveSessionsSnapshot as sharedBuildLiveSessionsSnapshot,
+  isExistingDirectory,
+  releaseExclusiveLock,
+  resolveFallbackDataDir,
+  tryAcquireExclusiveLock,
+  type LiveSessionsSnapshot,
+} from '../server/runtime-utils.ts';
 
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024; // 2 MB per pre-edit snapshot
 const MAX_CHECKPOINTS = 2000;
@@ -36,7 +43,8 @@ const MAX_CONV_EDITS = 200;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AGY_FAST_APPLY_EDITS_TOOL = 'mcp_agy-fast_fast_apply_edits';
 const AGY_FAST_SERVER = 'agy-fast_fast';
-const realpathNative = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync;
+const HOOK_LOCK_WAIT_MS = 600;
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 interface HookState {
   lastWorkspace: string;
@@ -46,10 +54,6 @@ interface HookState {
   editsByConversation: Record<string, string[]>;
   recentEdits: AgentEditEntry[];
   updatedAt: number;
-}
-
-interface LiveSessionsSnapshot {
-  liveIds: Set<string>;
 }
 
 interface SnapshotEntry {
@@ -111,41 +115,11 @@ async function readStdin(): Promise<string> {
 }
 
 function atomicWriteJson(filePath: string, obj: unknown): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   try {
-    writeFileSync(tmpFile, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-    renameSync(tmpFile, filePath);
+    sharedAtomicWriteJson(filePath, obj);
   } catch {
-    try { rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
+    // never block tool execution
   }
-}
-
-function canonicalizePath(targetPath: string): string {
-  const abs = resolve(String(targetPath || ''));
-  if (existsSync(abs)) {
-    try {
-      return realpathNative(abs);
-    } catch {
-      return abs;
-    }
-  }
-  const tail: string[] = [];
-  let cur = abs;
-  while (cur !== dirname(cur) && !existsSync(cur)) {
-    const base = basename(cur);
-    if (base) tail.unshift(base);
-    cur = dirname(cur);
-  }
-  let baseReal = cur;
-  if (existsSync(cur)) {
-    try {
-      baseReal = realpathNative(cur);
-    } catch {
-      baseReal = cur;
-    }
-  }
-  return tail.length ? join(baseReal, ...tail) : baseReal;
 }
 
 function isGitInternalRel(relPath: string): boolean {
@@ -158,15 +132,6 @@ function isGitInternalRel(relPath: string): boolean {
 function isFilesystemRoot(dirPath: string): boolean {
   const canon = canonicalizePath(dirPath);
   return !canon || dirname(canon) === canon;
-}
-
-function isExistingDirectory(dirPath: string): boolean {
-  if (!dirPath || typeof dirPath !== 'string' || dirPath.includes('\0')) return false;
-  try {
-    return statSync(dirPath).isDirectory();
-  } catch {
-    return false;
-  }
 }
 
 function hasGitMarkerSync(dirPath: string): boolean {
@@ -237,85 +202,8 @@ function normalizeRelPosix(p: string): string {
     .replace(/\/+$/, '');
 }
 
-function discoverSessionAppDataDirs(dataDir: string): string[] {
-  const explicit = String(process.env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
-  const candidates: string[] = [];
-  if (explicit) candidates.push(explicit);
-  if (dataDir) {
-    const parent1 = dirname(dataDir);
-    if (basename(parent1) === 'plugin_data') {
-      candidates.push(dirname(parent1));
-    }
-  }
-  const execData = String(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '').trim();
-  if (execData) {
-    for (let d = execData; d !== dirname(d); d = dirname(d)) {
-      if (basename(d) === 'sidecar_data') {
-        candidates.push(dirname(d));
-        break;
-      }
-    }
-  }
-
-  // Only restrict to explicit/derived host stores when dataDir is NOT the shared fallback cache
-  const isSharedFallback = !dataDir || canonicalizePath(dataDir) === canonicalizePath(resolveFallbackDataDir());
-  if (explicit && !isSharedFallback) {
-    return [...new Set(candidates.filter(Boolean))];
-  }
-
-  for (const name of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
-    candidates.push(join(homedir(), '.gemini', name));
-  }
-  return [...new Set(candidates.filter(Boolean))];
-}
-
 function buildLiveSessionsSnapshot(dataDir: string): LiveSessionsSnapshot | null {
-  const appDirs = discoverSessionAppDataDirs(dataDir);
-  let foundSessionStore = false;
-  const liveIds = new Set<string>();
-
-  for (const appDir of appDirs) {
-    const convDir = join(appDir, 'conversations');
-    if (isExistingDirectory(convDir)) {
-      let entries: string[];
-      try {
-        entries = readdirSync(convDir);
-      } catch {
-        // Fail closed: never infer deletion from a partially unreadable session store
-        return null;
-      }
-      foundSessionStore = true;
-      for (const name of entries) {
-        const id = name.replace(/\.(?:db(?:-wal|-shm)?|pb|json)$/i, '');
-        if (UUID_RE.test(id)) liveIds.add(id.toLowerCase());
-      }
-    }
-
-    const brainDir = join(appDir, 'brain');
-    if (isExistingDirectory(brainDir)) {
-      let entries: string[];
-      try {
-        entries = readdirSync(brainDir);
-      } catch {
-        // Fail closed: never infer deletion from a partially unreadable brain store
-        return null;
-      }
-      for (const name of entries) {
-        if (!UUID_RE.test(name)) continue;
-        const entryDir = join(brainDir, name);
-        if (
-          existsSync(join(entryDir, '.system_generated'))
-          || existsSync(join(entryDir, 'transcript_full.jsonl'))
-          || existsSync(join(entryDir, 'transcript.jsonl'))
-        ) {
-          foundSessionStore = true;
-          liveIds.add(name.toLowerCase());
-        }
-      }
-    }
-  }
-
-  return foundSessionStore ? { liveIds } : null;
+  return sharedBuildLiveSessionsSnapshot(dataDir ? [dataDir] : []);
 }
 
 function isConversationDeleted(
@@ -408,17 +296,6 @@ function pruneDeletedSessionsFromState(
   return dirty;
 }
 
-function isStrictSubpath(rel: string): boolean {
-  return Boolean(
-    rel
-    && rel !== '.'
-    && rel !== '..'
-    && !rel.startsWith('../')
-    && !rel.startsWith('..\\')
-    && !isAbsolute(rel),
-  );
-}
-
 /**
  * Resolves `targetPath` strictly inside `wsRoot` WITHOUT dereferencing a leaf symlink.
  * Rejects symlinks (including broken/dangling symlinks), parent symlink escapes, and any `.git` path segment.
@@ -483,11 +360,11 @@ function loadState(stateFile: string): HookState {
 function withShortDirLock(dataDir: string, fn: () => void): void {
   const lockFile = join(dataDir, '.rewind-gc.lock');
   let acquired = false;
-  const deadline = Date.now() + 150;
+  const deadline = Date.now() + HOOK_LOCK_WAIT_MS;
   while (!acquired && Date.now() <= deadline) {
     acquired = tryWithExclusiveLock(lockFile, fn);
     if (!acquired) {
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+      Atomics.wait(SLEEP_BUF, 0, 0, 15);
     }
   }
   if (!acquired) {
@@ -501,42 +378,14 @@ function capObjectKeys<T>(obj: Record<string, T>, maxKeys = 30): Record<string, 
   return Object.fromEntries(entries.slice(-maxKeys));
 }
 
-function resolveFallbackDataDir(): string {
-  if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
-    return join(base, 'agy-diff');
-  }
-  const cacheHome = process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
-  return join(cacheHome, 'agy-diff');
-}
-
 function tryWithExclusiveLock(lockFile: string, fn: () => void): boolean {
-  let fd: number | null = null;
+  const fd = tryAcquireExclusiveLock(lockFile, STALE_LOCK_MS);
+  if (fd === null) return false;
   try {
-    try {
-      fd = openSync(lockFile, 'wx', 0o600);
-    } catch (err: unknown) {
-      const e = err as { code?: string };
-      if (e?.code === 'EEXIST') {
-        try {
-          const st = statSync(lockFile);
-          if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
-            rmSync(lockFile, { force: true });
-            fd = openSync(lockFile, 'wx', 0o600);
-          }
-        } catch {
-          return false;
-        }
-      }
-      if (fd === null) return false;
-    }
     fn();
     return true;
   } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-      try { rmSync(lockFile, { force: true }); } catch { /* ignore */ }
-    }
+    releaseExclusiveLock(fd, lockFile);
   }
 }
 
@@ -890,13 +739,13 @@ function appendPreEditSnapshots(
     const chunkStr = entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
     // Serialize append against concurrent GC `renameSync` so lines never land on a replaced inode
     let appended = false;
-    const deadline = Date.now() + 150;
+    const deadline = Date.now() + HOOK_LOCK_WAIT_MS;
     while (!appended && Date.now() <= deadline) {
       appended = tryWithExclusiveLock(lockFile, () => {
         appendFileSync(jsonlFile, chunkStr, { encoding: 'utf-8', mode: 0o600 });
       });
       if (!appended) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+        Atomics.wait(SLEEP_BUF, 0, 0, 15);
       }
     }
     if (!appended) {
@@ -1373,10 +1222,16 @@ async function main(): Promise<void> {
       if (!payload.error) {
         const rawSingle = expandHomePath(String(resolvedTool.args.Path || resolvedTool.args.path || resolvedTool.args.TargetFile || ''));
         if (rawSingle && !rawSingle.includes('\0')) {
-          const absSingle = isAbsolute(rawSingle)
+          const isAbsInput = isAbsolute(rawSingle);
+          const absSingle = isAbsInput
             ? rawSingle
-            : (fallbackCwd ? resolve(fallbackCwd, rawSingle) : rawSingle);
-          appliedPaths = [absSingle];
+            : (fallbackCwd ? resolve(fallbackCwd, rawSingle) : '');
+          if (absSingle) {
+            const safe = resolveSnapshotTarget(absSingle, baseRoots, { allowAnyProjectDir: isAbsInput });
+            if (safe && isSafeNoSnapshotTarget(safe.leafAbs)) {
+              appliedPaths = [safe.leafAbs];
+            }
+          }
         }
       }
     } else if (resolvedTool.kind === 'apply_edits') {

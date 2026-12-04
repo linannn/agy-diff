@@ -92,6 +92,70 @@ interface VsCodeStoragePayload {
   };
 }
 
+function stripJsonc(raw: string): string {
+  const len = raw.length;
+  let noComments = '';
+  let inStr = false;
+  let escaped = false;
+  let i = 0;
+  while (i < len) {
+    const ch = raw[i];
+    if (inStr) {
+      noComments += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inStr = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      noComments += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      i += 2;
+      while (i < len && raw[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      i += 2;
+      while (i < len && !(raw[i] === '*' && raw[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    noComments += ch;
+    i++;
+  }
+  // Strip trailing commas ONLY outside string literals
+  let out = '';
+  inStr = false;
+  escaped = false;
+  for (let j = 0; j < noComments.length; j++) {
+    const ch = noComments[j];
+    if (inStr) {
+      out += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let k = j + 1;
+      while (k < noComments.length && /\s/.test(noComments[k])) k++;
+      if (noComments[k] === '}' || noComments[k] === ']') continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function parseVsCodeStorageJson(
   rawJson: string | VsCodeStoragePayload,
   { readFile = null }: { readFile?: ((fp: string) => string) | null } = {},
@@ -124,11 +188,16 @@ export function parseVsCodeStorageJson(
         const reader = readFile || ((fp: string) => (existsSync(fp) ? readFileSync(fp, 'utf-8') : ''));
         try {
           const wsRaw = reader(cfgPath);
-          const wsObj = wsRaw ? (JSON.parse(wsRaw) as { folders?: Array<{ path?: string }> }) : null;
+          const wsObj = wsRaw
+            ? (JSON.parse(stripJsonc(wsRaw)) as { folders?: Array<{ path?: string; uri?: string }> })
+            : null;
           if (Array.isArray(wsObj?.folders)) {
             for (const f of wsObj.folders) {
               if (typeof f?.path === 'string' && f.path) {
                 out.push(canonicalizePath(resolve(dirname(cfgPath), f.path)));
+              } else if (typeof f?.uri === 'string' && f.uri) {
+                const uriPath = fileUriToLocalPath(f.uri);
+                if (uriPath) out.push(canonicalizePath(uriPath));
               }
             }
           }
@@ -210,6 +279,39 @@ function readVsCodeOpenedProjects(ideId: string): string[] {
   return [];
 }
 
+async function queryZedOpenedPathsWithNodeSqlite(dbPath: string, sql: string): Promise<string[] | null> {
+  try {
+    // Dynamic module specifier keeps Node 20 and esbuild compatible while using built-in node:sqlite on Node >=22.5
+    const sqliteSpec = 'node:sqlite';
+    const mod = (await import(sqliteSpec)) as {
+      DatabaseSync?: new (path: string, opts?: { readOnly?: boolean }) => {
+        exec?: (sql: string) => void;
+        prepare: (query: string) => { all: () => Array<{ paths?: unknown }> };
+        close: () => void;
+      };
+    };
+    if (!mod?.DatabaseSync) return null;
+    const db = new mod.DatabaseSync(dbPath, { readOnly: true });
+    try {
+      try { db.exec?.('PRAGMA busy_timeout = 1000'); } catch { /* ignore */ }
+      const rows = db.prepare(sql).all();
+      const paths: string[] = [];
+      for (const row of rows) {
+        for (const rawLine of String(row?.paths ?? '').split(/\r?\n/)) {
+          const trimmed = rawLine.trim();
+          if (!trimmed) continue;
+          paths.push(canonicalizePath(trimmed));
+        }
+      }
+      return [...new Set(paths)];
+    } finally {
+      try { db.close(); } catch { /* ignore */ }
+    }
+  } catch {
+    return null;
+  }
+}
+
 async function readZedOpenedProjects(): Promise<string[]> {
   const candidates = IS_MAC
     ? [join(HOME, 'Library/Application Support/Zed/db/0-stable/db.sqlite')]
@@ -221,6 +323,9 @@ async function readZedOpenedProjects(): Promise<string[]> {
   if (!dbPath) return [];
 
   const sql = `SELECT paths FROM workspaces WHERE session_id = (SELECT session_id FROM workspaces WHERE session_id IS NOT NULL AND window_id IS NOT NULL ORDER BY timestamp DESC LIMIT 1) AND window_id IS NOT NULL ORDER BY timestamp DESC;`;
+  const nativePaths = await queryZedOpenedPathsWithNodeSqlite(dbPath, sql);
+  if (nativePaths !== null) return nativePaths;
+
   try {
     const { stdout } = await execFileAsync('sqlite3', ['-batch', '-list', '-noheader', '-readonly', dbPath, sql], {
       timeout: 1500,

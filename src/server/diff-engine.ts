@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { fileStemOf, lineMatchesSymbol, splitTextLines } from '../shared/text-utils.ts';
 import type {
   AstSymbol,
   ChangedMethodSummary,
@@ -34,13 +35,6 @@ export function isGeneratedPath(relPath: string): boolean {
   return GENERATED_PATTERNS.some((re) => re.test(relPath));
 }
 
-function splitTextLines(content: string): string[] {
-  const s = String(content ?? '');
-  if (!s) return [];
-  const trimmed = s.endsWith('\r\n') ? s.slice(0, -2) : (s.endsWith('\n') ? s.slice(0, -1) : s);
-  return trimmed.split(/\r?\n/);
-}
-
 interface GitRunResult {
   ok: boolean;
   stdout: string;
@@ -70,6 +64,10 @@ async function runGit(cwd: string, args: string[]): Promise<GitRunResult> {
 
 function isUnbornHeadError(res: GitRunResult | null): boolean {
   return /unknown revision|bad revision|ambiguous argument 'HEAD'|needed a single revision/i.test(res?.stderr || '');
+}
+
+function isMaxBufferError(res: GitRunResult | null): boolean {
+  return Boolean(res && (res.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(res.stderr || '')));
 }
 
 const GIT_ESC_MAP: Record<string, number> = { n: 10, r: 13, t: 9, '\\': 92, '"': 34 };
@@ -106,7 +104,9 @@ function unescapeGitPath(raw: string): string {
 }
 
 function stripDiffPrefix(rawHeaderPath: string, prefix: string): string {
-  const unquoted = unescapeGitPath(rawHeaderPath.trim());
+  // Git appends a trailing `\t` on `---`/`+++` headers when filenames contain spaces; preserve literal spaces!
+  const cleaned = String(rawHeaderPath || '').replace(/\r+$/, '').replace(/\t+$/, '');
+  const unquoted = unescapeGitPath(cleaned);
   return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted;
 }
 
@@ -297,24 +297,6 @@ export function parseStatusMapZ(statusStdout: string): {
   return { statusMap, renameMap };
 }
 
-function fileStemOf(relPath: string): string {
-  const base = basename(relPath);
-  const dot = base.lastIndexOf('.');
-  return dot > 0 ? base.slice(0, dot) : base;
-}
-
-function lineMatchesSymbol(l: DiffLine, sym: AstSymbol, addedLinesSet: Set<number> | null): boolean {
-  const ln = l.newLine ?? l.anchorNewLine;
-  if (ln == null || !Number.isFinite(ln)) return false;
-  if (l.type === 'del') {
-    // Allow deletion anchored at sym.startLine ONLY if sym.startLine itself was also replaced (signature/1-line edit);
-    // pure deletions of a preceding method above untouched sym have no add at sym.startLine.
-    if (ln === sym.startLine) return Boolean(addedLinesSet && addedLinesSet.has(sym.startLine));
-    return ln > sym.startLine && ln <= sym.endLine;
-  }
-  return ln >= sym.startLine && ln <= sym.endLine;
-}
-
 function safeReadRepoTextFile(repoRoot: string, relPath: string, absPath: string): string | null {
   try {
     const lst = lstatSync(absPath);
@@ -392,12 +374,21 @@ export async function analyzeWorkspaceDiff(
     branch = symRef.ok ? symRef.stdout.trim() : 'HEAD';
   }
 
-  const statusStdout = statusRes.ok ? statusRes.stdout : '';
+  if (!statusRes.ok) {
+    return {
+      ok: false,
+      error: statusRes.stderr.trim() || 'git status 执行失败',
+      workspace: repoRoot,
+      branch,
+      isGitRepo: true,
+    };
+  }
+  const statusStdout = statusRes.stdout;
   const { statusMap: rawStatusMap, renameMap: rawRenameMap } = parseStatusMapZ(statusStdout);
   const statusMap = new Map<string, string>();
   const renameMap = new Map<string, string>();
   for (const [relPath, code] of rawStatusMap.entries()) {
-    if (isPathCoveredByChildWorktree(relPath, childWorktreePrefixes)) continue;
+    if (relPath.endsWith('/') || isPathCoveredByChildWorktree(relPath, childWorktreePrefixes)) continue;
     statusMap.set(relPath, code);
     const oldRename = rawRenameMap.get(relPath);
     if (oldRename !== undefined) renameMap.set(relPath, oldRename);
@@ -464,21 +455,43 @@ export async function analyzeWorkspaceDiff(
   if (statusMap.size > 0) {
     if (headCommit === 'UNBORN') {
       diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, EMPTY_TREE_HASH]);
-      if (!diffRes.ok) diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS]);
+      if (!diffRes.ok) {
+        if (isMaxBufferError(diffRes)) {
+          diffTooLarge = true;
+        } else {
+          diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS]);
+          if (!diffRes.ok && isMaxBufferError(diffRes)) {
+            diffTooLarge = true;
+          }
+        }
+      }
     } else {
       diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, 'HEAD']);
       if (!diffRes.ok) {
         if (isUnbornHeadError(diffRes)) {
           diffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, EMPTY_TREE_HASH]);
-        } else if (diffRes.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(diffRes.stderr)) {
+          if (!diffRes.ok && isMaxBufferError(diffRes)) {
+            diffTooLarge = true;
+          }
+        } else if (isMaxBufferError(diffRes)) {
           diffTooLarge = true;
         }
       }
     }
+    if (diffRes && !diffRes.ok && !diffTooLarge) {
+      return {
+        ok: false,
+        error: diffRes.stderr.trim() || 'git diff 执行失败',
+        workspace: repoRoot,
+        branch,
+        isGitRepo: true,
+      };
+    }
   }
-  const diffStdout = diffRes?.stdout || '';
+  const diffStdout = diffTooLarge ? '' : (diffRes?.stdout || '');
 
-  const parsedMap = parseUnifiedDiff(diffStdout);
+  // When diffTooLarge, avoid parsing truncated mid-stream output; populate all tracked files as lazy placeholders
+  const parsedMap = diffTooLarge ? new Map<string, ParsedDiffFile>() : parseUnifiedDiff(diffStdout);
   for (const k of [...parsedMap.keys()]) {
     if (isPathCoveredByChildWorktree(k, childWorktreePrefixes)) {
       parsedMap.delete(k);
@@ -517,6 +530,24 @@ export async function analyzeWorkspaceDiff(
           changedRanges: [],
           isUntracked: true,
         });
+      } else {
+        // Keep untracked regular binary or >512KB files visible in the file list (never follow symlinks!)
+        try {
+          const lst = lstatSync(absPath);
+          if (!lst.isSymbolicLink() && lst.isFile() && resolvePathInsideRoot(repoRoot, relPath, { allowMissing: false }).ok) {
+            parsedMap.set(relPath, {
+              path: relPath,
+              oldPath: '',
+              added: 0,
+              removed: 0,
+              hunks: [],
+              changedRanges: [],
+              isUntracked: true,
+            });
+          }
+        } catch {
+          // ignore inaccessible untracked entry
+        }
       }
     }
   }
@@ -534,7 +565,7 @@ export async function analyzeWorkspaceDiff(
     let allAstSymbols: AstSymbol[] = [];
     const touchedMethods: ChangedMethodSummary[] = [];
 
-    if (!isDeleted && !isGenerated) {
+    if (!isDeleted && !isGenerated && (info.isUntracked || info.hunks.length > 0)) {
       try {
         const src = untrackedContentMap.get(relPath)?.content ?? safeReadRepoTextFile(repoRoot, relPath, absPath);
         if (src !== null) {
@@ -667,10 +698,14 @@ export async function analyzeWorkspaceDiff(
     delete f._allSymbols;
     delete f._stem;
 
-    if (inlinedCount < inlineLimit && !f.isGenerated && !f.isDeleted) {
+    const untracked = untrackedContentMap.get(f.path);
+    const hasInlineableContent = isUntracked
+      ? Boolean(untracked && untracked.lines.length > 0)
+      : rawHunks.length > 0;
+
+    if (inlinedCount < inlineLimit && !f.isGenerated && !f.isDeleted && hasInlineableContent) {
       let total = 0;
       let sliced: DiffHunk[] = [];
-      const untracked = untrackedContentMap.get(f.path);
       if (isUntracked && untracked) {
         const allLines = untracked.lines;
         total = allLines.length;
@@ -784,10 +819,48 @@ export async function getSingleFileDiff(
   const diffArgs = ['diff', ...GIT_DIFF_FLAGS, ...(pathspecs.length > 1 ? ['-M'] : [])];
   let diffRes = await runGit(repoRoot, [...diffArgs, 'HEAD', '--', ...pathspecs]);
   if (!diffRes.ok) {
-    diffRes = await runGit(repoRoot, [...diffArgs, EMPTY_TREE_HASH, '--', ...pathspecs]);
-    if (!diffRes.ok) {
-      diffRes = await runGit(repoRoot, [...diffArgs, '--', ...pathspecs]);
+    if (isMaxBufferError(diffRes)) {
+      return {
+        ok: true,
+        path: safeRel,
+        hunks: [],
+        totalLines: 0,
+        truncated: true,
+        omittedLines: 0,
+        reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+      };
     }
+    if (isUnbornHeadError(diffRes)) {
+      diffRes = await runGit(repoRoot, [...diffArgs, EMPTY_TREE_HASH, '--', ...pathspecs]);
+      if (!diffRes.ok) {
+        if (isMaxBufferError(diffRes)) {
+          return {
+            ok: true,
+            path: safeRel,
+            hunks: [],
+            totalLines: 0,
+            truncated: true,
+            omittedLines: 0,
+            reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+          };
+        }
+        diffRes = await runGit(repoRoot, [...diffArgs, '--', ...pathspecs]);
+      }
+    }
+  }
+  if (!diffRes.ok) {
+    if (isMaxBufferError(diffRes)) {
+      return {
+        ok: true,
+        path: safeRel,
+        hunks: [],
+        totalLines: 0,
+        truncated: true,
+        omittedLines: 0,
+        reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+      };
+    }
+    return { ok: false, error: diffRes.stderr.trim() || 'git diff 执行失败' };
   }
 
   let hunks: DiffHunk[] = [];
@@ -811,20 +884,22 @@ export async function getSingleFileDiff(
           return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '二进制文件，无法文本预览' };
         }
         const allLines = splitTextLines(content);
-        hunks = [
-          {
-            header: `@@ -0,0 +1,${allLines.length} @@ (新文件)`,
-            context: 'new file',
-            oldStart: 0,
-            newStart: 1,
-            lines: allLines.map((text, idx) => ({
-              type: 'add',
-              oldLine: null,
-              newLine: idx + 1,
-              text,
-            })),
-          },
-        ];
+        hunks = allLines.length > 0
+          ? [
+              {
+                header: `@@ -0,0 +1,${allLines.length} @@ (新文件)`,
+                context: 'new file',
+                oldStart: 0,
+                newStart: 1,
+                lines: allLines.map((text, idx) => ({
+                  type: 'add',
+                  oldLine: null,
+                  newLine: idx + 1,
+                  text,
+                })),
+              },
+            ]
+          : [];
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : '读取文件失败' };
       }

@@ -1,5 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
   AgentEditsState,
@@ -10,6 +9,9 @@ import type {
   PrefsPatch,
   UiLangPref,
 } from '../shared/types.ts';
+import { atomicWriteJson, resolveFallbackDataDir } from './runtime-utils.ts';
+
+export { resolveFallbackDataDir };
 
 const ALLOWED_MODES = new Set<string>(['cli', 'url']);
 const ALLOWED_JB_ARGS = new Set<string>(['auto', 'always', 'never']);
@@ -35,15 +37,6 @@ const MAX_WORKSPACE_PREFS = 64;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
-}
-
-export function resolveFallbackDataDir(): string {
-  if (process.platform === 'win32') {
-    const base = process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local');
-    return join(base, 'agy-diff');
-  }
-  const cacheHome = process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
-  return join(cacheHome, 'agy-diff');
 }
 
 export function resolveDataDir(): string {
@@ -147,13 +140,30 @@ function isUiLangPref(v: unknown): v is UiLangPref {
   return typeof v === 'string' && ALLOWED_UI_LANGS.has(v);
 }
 
+const prefsFileCache = new Map<string, { sig: string; value: Prefs }>();
+const agentEditsFileCache = new Map<string, { sig: string; value: AgentEditsState }>();
+
+function fileStatSig(filePath: string): string | null {
+  try {
+    const st = statSync(filePath);
+    return `${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return null;
+  }
+}
+
 export function loadPrefs(): Prefs {
   const file = prefsFilePath();
   try {
-    if (existsSync(file)) {
+    const sig = fileStatSig(file);
+    if (sig) {
+      const hit = prefsFileCache.get(file);
+      if (hit && hit.sig === sig) {
+        return structuredClone(hit.value);
+      }
       const parsed: unknown = JSON.parse(readFileSync(file, 'utf-8'));
       if (isPlainObject(parsed)) {
-        return {
+        const result: Prefs = {
           defaultMode: isJumpMode(parsed.defaultMode) ? parsed.defaultMode : DEFAULT_PREFS.defaultMode,
           jetbrainsProjectArg: isJbArg(parsed.jetbrainsProjectArg)
             ? parsed.jetbrainsProjectArg
@@ -167,7 +177,12 @@ export function loadPrefs(): Prefs {
           customCliPaths: sanitizeStringMap(parsed.customCliPaths, { allowedKeys: ALLOWED_CLI_IDS }),
           customIde: sanitizeCustomIde(parsed.customIde, DEFAULT_PREFS.customIde),
         };
+        if (prefsFileCache.size > 16) prefsFileCache.clear();
+        prefsFileCache.set(file, { sig, value: result });
+        return structuredClone(result);
       }
+    } else {
+      prefsFileCache.delete(file);
     }
   } catch {
     // fallback to defaults
@@ -215,14 +230,13 @@ export function savePrefs(patch: PrefsPatch | Record<string, unknown>): Prefs {
   };
 
   const file = prefsFilePath();
-  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-  try {
-    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-    renameSync(tmp, file);
-  } catch (err) {
-    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw err;
+  atomicWriteJson(file, next);
+  const nextSig = fileStatSig(file);
+  if (nextSig) {
+    if (prefsFileCache.size > 16) prefsFileCache.clear();
+    prefsFileCache.set(file, { sig: nextSig, value: structuredClone(next) });
+  } else {
+    prefsFileCache.delete(file);
   }
   return next;
 }
@@ -235,30 +249,37 @@ export function rememberWorkspaceIde(workspace: string, ideId: string): Prefs {
 }
 
 export function loadAgentEditsState(): AgentEditsState | null {
-  const candidates = [
-    join(resolveDataDir(), 'agent-edits.json'),
-    // ANTIGRAVITY_EXECUTABLE_DATA_DIR = <appData>/sidecar_data/<plugin>/<sidecar>/data (4 levels up to <appData>)
-    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
-      ? join(dirname(dirname(dirname(dirname(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR)))), 'plugin_data', 'agy-diff', 'agent-edits.json')
-      : '',
-    join(resolveFallbackDataDir(), 'agent-edits.json'),
-  ].filter(Boolean);
+  const candidates = getAllDataDirs().map((dir) => join(dir, 'agent-edits.json'));
 
   let newest: AgentEditsState | null = null;
   let newestTs = -1;
   for (const p of new Set(candidates)) {
     try {
-      if (!existsSync(p)) continue;
-      const parsed: unknown = JSON.parse(readFileSync(p, 'utf-8'));
-      if (!isPlainObject(parsed)) continue;
-      const ts = Number(parsed.updatedAt) || 0;
+      const sig = fileStatSig(p);
+      if (!sig) {
+        agentEditsFileCache.delete(p);
+        continue;
+      }
+      let parsedObj: AgentEditsState | null = null;
+      const hit = agentEditsFileCache.get(p);
+      if (hit && hit.sig === sig) {
+        parsedObj = hit.value;
+      } else {
+        if (!existsSync(p)) continue;
+        const parsed: unknown = JSON.parse(readFileSync(p, 'utf-8'));
+        if (!isPlainObject(parsed)) continue;
+        parsedObj = parsed as AgentEditsState;
+        if (agentEditsFileCache.size > 16) agentEditsFileCache.clear();
+        agentEditsFileCache.set(p, { sig, value: parsedObj });
+      }
+      const ts = Number(parsedObj.updatedAt) || 0;
       if (!newest || ts > newestTs) {
-        newest = parsed as AgentEditsState;
+        newest = parsedObj;
         newestTs = ts;
       }
     } catch {
       // ignore corrupted/partial file
     }
   }
-  return newest;
+  return newest ? structuredClone(newest) : null;
 }

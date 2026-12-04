@@ -15,6 +15,7 @@ const SUITES: TestSuiteEntry[] = [
   { name: 'rewind', path: './tests/rewind.test.ts' },
   { name: 'agy-fast-compat', path: './tests/agy-fast-compat.test.ts' },
   { name: 'worktree-storage-ide', path: './tests/worktree-storage-ide.test.ts' },
+  { name: 'web-and-routes', path: './tests/web-and-routes.test.ts' },
 ];
 
 const filter = (process.argv[2] || '').trim().toLowerCase();

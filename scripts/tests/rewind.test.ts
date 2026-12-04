@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadAgentEditsState } from '../../src/server/prefs-store.ts';
 import { getRewindInfo, loadRewindIndex, rewindChanges, undoRewind } from '../../src/server/rewind-engine.ts';
@@ -211,6 +211,24 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal(existsSync(rwTarget), true, 'Rename rewind must restore original important.ts');
   assert.equal(existsSync(join(rwRepo, 'renamed-important.ts')), false, 'Rename rewind must delete new name');
 
+  // Executable bit (Git mode 100755) must survive Git HEAD rewind after deletion or chmod -x on POSIX
+  if (process.platform !== 'win32') {
+    const execScript = join(rwRepo, 'run.sh');
+    writeFileSync(execScript, '#!/bin/sh\necho ok\n', 'utf-8');
+    chmodSync(execScript, 0o755);
+    execFileSync('git', ['add', 'run.sh'], { cwd: rwRepo });
+    execFileSync('git', ['commit', '-m', 'add executable script'], { cwd: rwRepo, stdio: 'ignore' });
+    rmSync(execScript);
+    const execDelRewind = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'run.sh' });
+    assert.equal(execDelRewind.ok, true, `Deleted executable rewind failed: ${execDelRewind.error}`);
+    assert.notEqual(statSync(execScript).mode & 0o111, 0, 'Restored deleted 100755 script must retain executable bit');
+    assert.equal(execFileSync('git', ['status', '--porcelain', '--', 'run.sh'], { cwd: rwRepo, encoding: 'utf-8' }).trim(), '', 'Restored 100755 script must be clean in git status');
+    chmodSync(execScript, 0o644);
+    const chmodRewind = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'run.sh' });
+    assert.equal(chmodRewind.ok, true, `Chmod executable rewind failed: ${chmodRewind.error}`);
+    assert.notEqual(statSync(execScript).mode & 0o111, 0, 'Rewinding chmod -x on 100755 script must restore executable bit');
+  }
+
   // Security guards: non-Git workspace must NEVER delete files (P0-2), symlinks & .git/.GIT blocked (P0-3)
   const nonGitDir = join(tempRoot, 'non-git-ws');
   mkdirSync(nonGitDir, { recursive: true });
@@ -233,6 +251,16 @@ export async function run(ctx: TestContext): Promise<void> {
     const symRewind = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'link-to-important.ts' });
     assert.equal(symRewind.ok, false, 'Must reject in-workspace symlink rewind');
     assert.ok(readFileSync(rwTarget, 'utf-8').includes('DO_NOT_OVERWRITE'), 'Symlink target must remain intact!');
+
+    // Deleted tracked symlink in HEAD (mode 120000) must NEVER be materialized as a regular file containing target text!
+    const trackedSym = join(rwRepo, 'tracked-sym.ts');
+    symlinkSync('important.ts', trackedSym, 'file');
+    execFileSync('git', ['add', 'tracked-sym.ts'], { cwd: rwRepo });
+    execFileSync('git', ['commit', '-m', 'add tracked symlink'], { cwd: rwRepo, stdio: 'ignore' });
+    rmSync(trackedSym);
+    const delSymRewind = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'tracked-sym.ts' });
+    assert.equal(delSymRewind.ok, false, 'Must reject git rewind of deleted tracked symlink (mode 120000)');
+    assert.equal(existsSync(trackedSym), false, 'Deleted tracked symlink must not be written back as a regular file');
   }
   assert.equal((await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: '.git/config' })).ok, false);
   assert.equal((await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'sub/.GIT/config' })).ok, false);

@@ -21,7 +21,7 @@ import {
   type TranscriptOp,
   type TranscriptWriteOp,
 } from './transcript-tracker.ts';
-import { isDirectMemberOfRoot } from './worktree-discovery.ts';
+import { isDirectMemberOfRoot, listDirectNestedWorktreePrefixesSync } from './worktree-discovery.ts';
 
 const execFileAsync = promisify(execFile);
 const ALLOWED_SCOPES = new Set(['turn', 'git', 'session']);
@@ -324,7 +324,10 @@ export async function resolveScopedFileBeforeAfter({
   const normScope = ALLOWED_SCOPES.has(scope) ? scope : 'git';
 
   // 1. Turn-scoped exact before/after reconstruction
-  if (normScope === 'turn' && conversationId) {
+  if (normScope === 'turn') {
+    if (!conversationId) {
+      return { ok: false, error: '当前环境无会话 ID，无法对比本轮改动' };
+    }
     const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
     if (parsed.found && parsed.turns.length > 0) {
       const scopedTurns = parsed.turns
@@ -338,7 +341,10 @@ export async function resolveScopedFileBeforeAfter({
         let turnIdx = scopedTurns.length - 1;
         if (turnNumber) {
           const foundIdx = scopedTurns.findIndex((t) => t.turnNumber === Number(turnNumber));
-          if (foundIdx >= 0) turnIdx = foundIdx;
+          if (foundIdx < 0) {
+            return { ok: false, error: `找不到第 ${turnNumber} 轮修改记录` };
+          }
+          turnIdx = foundIdx;
         }
         const chosenTurn = scopedTurns[turnIdx];
         const fileOps = chosenTurn.ops.filter((op) => op.absPath === absPath);
@@ -443,7 +449,8 @@ export async function resolveScopedFileBeforeAfter({
           }
 
           // No usable PreToolUse snapshot: try reverse-patching from nextState or live disk file
-          const anchorAfter = hasLaterTurnOps && nextState && nextState.existed && !nextState.buf.includes(0)
+          const usedNextState = Boolean(hasLaterTurnOps && nextState && nextState.existed && !nextState.buf.includes(0));
+          const anchorAfter = usedNextState && nextState
             ? { text: nextState.buf.toString('utf-8'), existed: true, canLive: false }
             : (disk.existed && !disk.buf.includes(0)
                 ? { text: disk.buf.toString('utf-8'), existed: true, canLive: !hasLaterTurnOps }
@@ -452,7 +459,7 @@ export async function resolveScopedFileBeforeAfter({
           if (anchorAfter) {
             let afterText = anchorAfter.text;
             let afterOk = true;
-            if (hasLaterTurnOps && anchorAfter.canLive === false && !nextState) {
+            if (hasLaterTurnOps && !usedNextState) {
               // Unwind later turns in reverse from live disk
               for (let i = scopedTurns.length - 1; i > turnIdx; i--) {
                 const opsI = scopedTurns[i].ops.filter((op) => op.absPath === absPath);
@@ -533,6 +540,7 @@ export async function resolveScopedFileBeforeAfter({
         }
       }
     }
+    return { ok: false, error: '当前轮次无此文件的修改记录' };
   }
 
   // 2. Session-scoped before/after: earliest PreToolUse snapshot in conversation -> HEAD -> reverse-patch
@@ -687,9 +695,12 @@ export async function resolveAllScopedFilesBeforeAfter({
       }))
       .filter((t) => t.ops.length > 0);
     if (scopedTurns.length > 0) {
-      const chosenTurn = (resolvedTurnNumber
+      const chosenTurn = resolvedTurnNumber
         ? scopedTurns.find((t) => t.turnNumber === resolvedTurnNumber)
-        : null) || scopedTurns[scopedTurns.length - 1];
+        : scopedTurns[scopedTurns.length - 1];
+      if (!chosenTurn) {
+        return { ok: false, error: `找不到第 ${resolvedTurnNumber} 轮修改记录` };
+      }
       resolvedTurnNumber = chosenTurn.turnNumber;
       label = `turn-${chosenTurn.turnNumber}`;
       for (const op of chosenTurn.ops) {
@@ -722,12 +733,26 @@ export async function resolveAllScopedFilesBeforeAfter({
         ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall'],
         { cwd: gitRoot, maxBuffer: 8 * 1024 * 1024, timeout: 5000 },
       );
+      const childWorktreePrefixes = listDirectNestedWorktreePrefixesSync(gitRoot);
       const { statusMap, renameMap } = parseStatusMapZ(stdout);
+      const gitCandidates: Array<{ rel: string; oldPath: string; isNoise: boolean }> = [];
       for (const [rel, code] of statusMap.entries()) {
-        if (!isDirectMemberOfRoot(gitRoot, join(gitRoot, rel))) continue;
+        if (rel.endsWith('/')) continue;
+        const normRel = rel.replace(/\\/g, '/').replace(/\/+$/, '');
+        if (!normRel) continue;
+        if (childWorktreePrefixes.some((p) => normRel === p || normRel.startsWith(`${p}/`))) continue;
+        if (!isDirectMemberOfRoot(gitRoot, join(gitRoot, normRel))) continue;
         const isDeleted = code.includes('D');
-        if (hideNoise && (isGeneratedPath(rel) || isDeleted)) continue;
-        addTarget(rel, renameMap.get(rel) || '');
+        gitCandidates.push({
+          rel: normRel,
+          oldPath: renameMap.get(rel) || '',
+          isNoise: isGeneratedPath(normRel) || isDeleted,
+        });
+      }
+      const hasCodeCandidate = gitCandidates.some((c) => !c.isNoise);
+      for (const item of gitCandidates) {
+        if (hideNoise && hasCodeCandidate && item.isNoise) continue;
+        addTarget(item.rel, item.oldPath);
       }
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : '读取 Git 变更列表失败' };

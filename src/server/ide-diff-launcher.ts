@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { OpenAllDiffResult, OpenDiffResult } from '../shared/types.ts';
 import { resolveAllScopedFilesBeforeAfter, resolveScopedFileBeforeAfter } from './diff-snapshot-resolver.ts';
@@ -25,7 +25,7 @@ function getDiffCacheDir(): string {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
       try {
-        if (statSync(p).mtimeMs < cutoff) rmSync(p, { recursive: true, force: true });
+        if (lstatSync(p).mtimeMs < cutoff) rmSync(p, { recursive: true, force: true });
       } catch {
         // ignore
       }
@@ -75,7 +75,6 @@ export function resolveZedDiffCwd(targetWorkspace: string, zedOpenedPaths: strin
       if (isStrictSubpath(relCandInTarget)) {
         if (1 > bestScore) {
           bestScore = 1;
-          bestSpec = candCanon.length;
           bestPath = dir;
         }
       }
@@ -211,11 +210,24 @@ type GitNoIndexResult =
   | { ok: true; stdout: string }
   | { ok: false; error: string };
 
-function runGitNoIndexDiff(beforeDir: string, afterDir: string, cwd: string): Promise<GitNoIndexResult> {
+export function runGitNoIndexDiff(beforeDir: string, afterDir: string, cwd: string): Promise<GitNoIndexResult> {
   return new Promise((resolveDiff) => {
     execFile(
       'git',
-      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--no-color', '--no-ext-diff', '--', beforeDir, afterDir],
+      [
+        '-c',
+        'core.quotepath=false',
+        'diff',
+        '--no-index',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        '--',
+        beforeDir,
+        afterDir,
+      ],
       { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 10000, encoding: 'utf-8' },
       (err, stdout, stderr) => {
         // `git diff --no-index` returns exit code 0 when identical, 1 when diffs exist, >1 on error

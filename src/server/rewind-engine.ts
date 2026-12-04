@@ -21,13 +21,13 @@ import type {
   RewindInfo,
   RewindResult,
   RewindSkippedFile,
-  TurnMeta,
   TurnSnapshotSummary,
   UndoRewindResult,
   UndoSummary,
 } from '../shared/types.ts';
 import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.ts';
 import { getAllDataDirs, resolveDataDir } from './prefs-store.ts';
+import { atomicWriteJson, withAsyncDirLock } from './runtime-utils.ts';
 import { parseConversationTurns, type TranscriptOp, type TranscriptTurn } from './transcript-tracker.ts';
 import { isDirectMemberOfRoot } from './worktree-discovery.ts';
 
@@ -117,15 +117,24 @@ function getPrimaryStorageDir(): string {
   return resolveDataDir();
 }
 
-function atomicWriteJson(filePath: string, obj: unknown): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+let undoStoreMutex: Promise<void> = Promise.resolve();
+
+async function withUndoStoreLock<T>(storageDir: string, fn: () => T | Promise<T>): Promise<T> {
+  const prev = undoStoreMutex;
+  let release!: () => void;
+  undoStoreMutex = new Promise<void>((r) => { release = r; });
+  await prev;
   try {
-    writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
-    renameSync(tmp, filePath);
-  } catch (err) {
-    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw err;
+    let result!: T;
+    const locked = await withAsyncDirLock(storageDir, { waitMs: 600 }, async () => {
+      result = await fn();
+    });
+    if (!locked) {
+      result = await fn();
+    }
+    return result;
+  } finally {
+    release();
   }
 }
 
@@ -385,11 +394,14 @@ function writeUndoRecords(storageDir: string, records: UndoRecord[]): void {
   gcSidecarUndoBlobs(storageDir, trimmed);
 }
 
-function saveUndoRecord(record: UndoRecord): void {
+async function saveUndoRecord(record: UndoRecord): Promise<void> {
   const storageDir = getPrimaryStorageDir();
-  const records = loadUndoRecords().filter((r) => r && r.undoId !== record.undoId);
-  records.push(record);
-  writeUndoRecords(storageDir, records);
+  await withUndoStoreLock(storageDir, () => {
+    undoFileCache.delete(join(storageDir, 'rewind-undo.json'));
+    const records = loadUndoRecords().filter((r) => r && r.undoId !== record.undoId);
+    records.push(record);
+    writeUndoRecords(storageDir, records);
+  });
 }
 
 function parseTsMs(isoOrMs: string | number | null | undefined): number {
@@ -492,7 +504,6 @@ export function findEarliestCheckpointForTurn(
 export function getRewindInfo(
   conversationId: string,
   workspaceRoot: string,
-  turnsMeta: TurnMeta[] = [],
   { fallbackCwd = '' }: { fallbackCwd?: string } = {},
 ): RewindInfo {
   const rootCanon = workspaceRoot ? canonicalizePath(workspaceRoot) : '';
@@ -592,7 +603,6 @@ export function getRewindInfo(
     etag: `${updatedAt}:${Object.keys(turnSnapshots).length}:${lastUndo?.undoId || ''}`,
     turnSnapshots,
     lastUndo,
-    knownTurns: turnsMeta.length,
   };
   rewindInfoCache.set(memoKey, result);
   if (rewindInfoCache.size > 16) {
@@ -765,18 +775,51 @@ async function inspectGitPathStatus(rootCanon: string, relPath: string): Promise
 }
 
 type ReadGitHeadResult =
-  | { status: 'found'; buffer: Buffer }
+  | { status: 'found'; buffer: Buffer; mode: number }
   | { status: 'missing'; buffer: null }
   | { status: 'error'; error: string };
 
 async function readGitHeadFileStrict(rootCanon: string, relPath: string): Promise<ReadGitHeadResult> {
-  // First probe existence in HEAD with `cat-file -e` so errors (timeout/maxBuffer) are NEVER mistaken for "untracked"!
+  // Inspect exact tree entry mode/type/oid in HEAD via `ls-tree -z` so:
+  // 1) errors (timeout/maxBuffer) are NEVER mistaken for "untracked",
+  // 2) non-regular Git entries (120000 symlink, 160000 gitlink, 040000 tree) are NEVER materialized as regular files.
+  let blobOid = '';
+  let fileMode = 0o644;
   try {
-    await execFileAsync(
+    const { stdout } = await execFileAsync(
       'git',
-      ['--literal-pathspecs', 'cat-file', '-e', `HEAD:${relPath}`],
-      { cwd: rootCanon, timeout: 3000 },
+      ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', relPath],
+      { cwd: rootCanon, encoding: 'utf-8', maxBuffer: 256 * 1024, timeout: 3000 },
     );
+    const records = stdout.split('\0').filter(Boolean);
+    if (records.length === 0) {
+      return { status: 'missing', buffer: null };
+    }
+    let matchedEntry: { mode: string; type: string; oid: string } | null = null;
+    for (const rec of records) {
+      const m = /^(\d{6}) (\w+) ([0-9a-f]{40,64})\t([\s\S]*)$/.exec(rec);
+      if (m && m[4] === relPath) {
+        matchedEntry = { mode: m[1], type: m[2], oid: m[3] };
+        break;
+      }
+    }
+    if (!matchedEntry) {
+      return { status: 'missing', buffer: null };
+    }
+    if (matchedEntry.mode === '120000') {
+      return { status: 'error', error: 'Git HEAD 中该路径为符号链接（symlink），出于安全限制拒绝自动回滚' };
+    }
+    if (matchedEntry.mode === '160000') {
+      return { status: 'error', error: 'Git HEAD 中该路径为子模块（gitlink），拒绝自动回滚' };
+    }
+    if (matchedEntry.type !== 'blob' || (matchedEntry.mode !== '100644' && matchedEntry.mode !== '100755')) {
+      return {
+        status: 'error',
+        error: `Git HEAD 中该路径不是普通文件（mode=${matchedEntry.mode}, type=${matchedEntry.type}），拒绝自动回滚`,
+      };
+    }
+    blobOid = matchedEntry.oid;
+    fileMode = matchedEntry.mode === '100755' ? 0o755 : 0o644;
   } catch (err: unknown) {
     const e = err as { stderr?: string; message?: string; killed?: boolean; code?: string | number };
     const stderr = String(e?.stderr || e?.message || '');
@@ -792,10 +835,10 @@ async function readGitHeadFileStrict(rootCanon: string, relPath: string): Promis
   try {
     const { stdout } = await execFileAsync(
       'git',
-      ['--literal-pathspecs', 'cat-file', '-p', `HEAD:${relPath}`],
+      ['--literal-pathspecs', 'cat-file', 'blob', blobOid],
       { cwd: rootCanon, encoding: 'buffer', maxBuffer: 6 * 1024 * 1024, timeout: 5000 },
     );
-    return { status: 'found', buffer: stdout };
+    return { status: 'found', buffer: stdout, mode: fileMode };
   } catch (err: unknown) {
     const e = err as { code?: string | number; message?: string };
     if (e?.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER') {
@@ -841,6 +884,7 @@ type RewindPlan =
       relPath: string;
       action: 'write';
       buffer: Buffer;
+      mode?: number;
       source: string;
       gitRoot?: string;
       gitRel?: string;
@@ -1058,6 +1102,7 @@ export async function rewindChanges({
           gitRel: origChecked.relPath,
           action: 'write',
           buffer: origHead.buffer,
+          mode: origHead.mode,
           source: 'git-head',
           unstageAfter: true,
         });
@@ -1084,6 +1129,7 @@ export async function rewindChanges({
             gitRel,
             action: 'write',
             buffer: headObj.buffer,
+            mode: headObj.mode,
             source: 'git-head',
             unstageAfter: true,
           });
@@ -1131,7 +1177,7 @@ export async function rewindChanges({
     for (const plan of plans) {
       try {
         if (plan.action === 'write') {
-          atomicWriteBuffer(plan.absPath, plan.buffer, backupModeByAbs.get(plan.absPath) || 0o644);
+          atomicWriteBuffer(plan.absPath, plan.buffer, plan.mode ?? backupModeByAbs.get(plan.absPath) ?? 0o644);
           if (plan.unstageAfter) {
             await unstageGitPath(plan.gitRoot || rootCanon, plan.gitRel || plan.relPath);
           }
@@ -1166,7 +1212,7 @@ export async function rewindChanges({
 
     // Persist Undo record ONLY for files that were actually mutated, with post-rewind hashes!
     const undoId = `undo_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-    saveUndoRecord({
+    await saveUndoRecord({
       undoId,
       ts: Date.now(),
       conversationId: conversationId || '',
@@ -1259,6 +1305,12 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
           };
         }
         if (f.postExisted && f.postHash) {
+          if (checked.stat && checked.stat.size > MAX_BACKUP_BYTES) {
+            return {
+              ok: false,
+              error: `撤销已中止：${checked.relPath} 在回滚后体积过大，为防覆盖已取消撤销`,
+            };
+          }
           const curHash = createHash('sha256').update(readFileSync(checked.absPath)).digest('hex');
           if (curHash !== f.postHash) {
             return {
@@ -1305,12 +1357,19 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
       return { ok: false, error: `撤销写入失败: ${failedFiles[0].reason}` };
     }
 
-    if (remainingEntries.length > 0) {
-      records[idx] = { ...rec, consumed: false, files: remainingEntries };
-    } else {
-      records[idx] = { ...rec, consumed: true };
-    }
-    writeUndoRecords(storageDir, records);
+    await withUndoStoreLock(storageDir, () => {
+      undoFileCache.delete(join(storageDir, 'rewind-undo.json'));
+      const latestRecords = loadUndoRecords();
+      const latestIdx = latestRecords.findIndex((r) => r && r.undoId === undoId);
+      if (latestIdx >= 0) {
+        if (remainingEntries.length > 0) {
+          latestRecords[latestIdx] = { ...latestRecords[latestIdx], consumed: false, files: remainingEntries };
+        } else {
+          latestRecords[latestIdx] = { ...latestRecords[latestIdx], consumed: true };
+        }
+        writeUndoRecords(storageDir, latestRecords);
+      }
+    });
     rewindInfoCache.clear();
 
     return {

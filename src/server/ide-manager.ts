@@ -302,8 +302,8 @@ export const IDE_SPECS: IdeSpec[] = [
     cliName: 'idea',
     urlScheme: 'idea',
     fallbackShow: true,
-    ...jetbrainsPaths('idea', ['IntelliJ IDEA', 'IntelliJ IDEA Ultimate', 'IntelliJ IDEA CE'], ['intellij-idea-ultimate', 'intellij-idea-community']),
-    runningPattern: /(?:IntelliJ IDEA(?:\s+(?:CE|Ultimate))?\.app\/Contents\/MacOS\/idea|(?:^|\/)idea(?:\.sh)?$|^idea64\.exe$)/i,
+    ...jetbrainsPaths('idea', ['IntelliJ IDEA', 'IntelliJ IDEA Ultimate', 'IntelliJ IDEA CE', 'IntelliJ IDEA Community Edition'], ['intellij-idea-ultimate', 'intellij-idea-community']),
+    runningPattern: /(?:IntelliJ IDEA(?:\s+(?:CE|Ultimate|Community Edition))?\.app\/Contents\/MacOS\/idea|(?:^|\/)idea(?:\.sh)?$|^idea64\.exe$)/i,
   },
   {
     id: 'webstorm',
@@ -322,8 +322,8 @@ export const IDE_SPECS: IdeSpec[] = [
     family: 'jetbrains',
     cliName: 'pycharm',
     urlScheme: 'pycharm',
-    ...jetbrainsPaths('pycharm', ['PyCharm', 'PyCharm CE', 'PyCharm Professional'], ['pycharm-professional', 'pycharm-community']),
-    runningPattern: /(?:PyCharm(?:\s+(?:CE|Professional))?\.app\/Contents\/MacOS\/pycharm|(?:^|\/)pycharm(?:\.sh)?$|^pycharm64\.exe$)/i,
+    ...jetbrainsPaths('pycharm', ['PyCharm', 'PyCharm CE', 'PyCharm Professional', 'PyCharm Community Edition'], ['pycharm-professional', 'pycharm-community']),
+    runningPattern: /(?:PyCharm(?:\s+(?:CE|Professional|Community Edition))?\.app\/Contents\/MacOS\/pycharm|(?:^|\/)pycharm(?:\.sh)?$|^pycharm64\.exe$)/i,
   },
   {
     id: 'goland',
@@ -596,7 +596,9 @@ export function buildUrl(
   if (!spec.urlScheme) return '';
   const posixPath = String(absFile || '').replace(/\\/g, '/');
   const normalizedForUri = /^[A-Za-z]:\//.test(posixPath) ? `/${posixPath}` : posixPath;
-  const encodedPath = encodeURIComponent(normalizedForUri).replace(/%2F/g, '/').replace(/%3A/gi, ':');
+  const encodedPath = encodeURIComponent(normalizedForUri)
+    .replace(/%2F/g, '/')
+    .replace(/^\/([A-Za-z])%3A\//i, '/$1:/');
   if (spec.family === 'jetbrains') {
     return `${spec.urlScheme}://open?file=${encodeURIComponent(absFile)}&line=${line}&column=${column}`;
   }
@@ -620,8 +622,17 @@ export interface SpawnIdeResult {
 
 export async function openExternalUrl(url: string, cwd: string): Promise<SpawnIdeResult> {
   if (IS_MAC) {
-    await execFileAsync('open', [url], { cwd, timeout: 5000 });
-    return { ok: true, command: `open "${url}"` };
+    try {
+      await execFileAsync('open', [url], { cwd, timeout: 5000 });
+      return { ok: true, command: `open "${url}"` };
+    } catch (err: unknown) {
+      const e = err as { stderr?: string; message?: string };
+      return {
+        ok: false,
+        error: String(e?.stderr || e?.message || 'open failed').trim(),
+        command: `open "${url}"`,
+      };
+    }
   }
   if (IS_LINUX) {
     // Use detached spawnIdeCommand so cold-started GUI IDEs inheriting pipes never hang xdg-open for 5s!

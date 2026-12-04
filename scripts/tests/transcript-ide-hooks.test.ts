@@ -198,7 +198,7 @@ export async function run(ctx: TestContext): Promise<void> {
   });
   assert.equal(hookOut.trim(), '{}');
   const hookState = loadAgentEditsState();
-  assert.ok(hookState && hookState.editsByConversation?.[convId]?.includes(cnFile));
+  assert.ok(hookState && hookState.editsByConversation?.[convId]?.includes(canonicalizePath(cnFile)));
   assert.equal(loadPrefs().defaultMode, 'cli');
   console.log('   ✓ Hook atomic write & loader passed');
 }

@@ -11,6 +11,7 @@ import type {
   StorageStats,
   UndoRewindResult,
 } from '../shared/types.ts';
+import { shouldApplyHideNoise } from '../shared/web-pure.ts';
 import { bindDelegatedEvents, type LoadDiffOptions } from './events.ts';
 import {
   renderChromeView,
@@ -121,6 +122,7 @@ import {
         openSettingsDrawer,
         triggerStorageClean,
         fetchSingleFileDiff,
+        refetchExpandedFiles,
         toggleFileDiff,
         triggerJump,
         triggerIdeDiff,
@@ -209,7 +211,19 @@ import {
       // ignore
     } finally {
       state.storageLoading = false;
-      if (state.showSettings) renderChrome();
+      if (state.showSettings) {
+        const usageEl = document.querySelector<HTMLElement>('#chrome-host .storage-usage');
+        if (usageEl) {
+          if (state.storageStats) {
+            const capMb = Number(state.settingsDraft?.maxStorageMb) || 64;
+            usageEl.textContent = `${formatBytes(state.storageStats.totalBytes)} / ${capMb} MB`;
+          } else {
+            usageEl.textContent = t('loadFailed');
+          }
+        } else {
+          renderChrome();
+        }
+      }
     }
   }
 
@@ -239,6 +253,9 @@ import {
     }
   }
 
+  const queuedOrFetchingDiffKeys = new Set<string>();
+  const fileDiffSeqByKey = new Map<string, number>();
+
   async function fetchSingleFileDiff(
     scope: DiffScope,
     relPath: string,
@@ -249,6 +266,9 @@ import {
     const reqGen = runtime.cacheGen;
     const turnNum = scope === 'turn' ? activeTurnNumber() : null;
     const key = `${scope}:${scope === 'turn' ? String(turnNum || 'latest') : '0'}:${relPath}`;
+    const reqSeq = (fileDiffSeqByKey.get(key) || 0) + 1;
+    fileDiffSeqByKey.set(key, reqSeq);
+    queuedOrFetchingDiffKeys.add(key);
     const convId = activeConvId();
 
     const prevEntry = state.fileDiffCache.get(key)
@@ -265,17 +285,19 @@ import {
     renderFiles();
 
     try {
+      const anchor = state.anchorWorkspace || state.clientWorkspace || '';
       const qs = new URLSearchParams({
         workspace: reqWorkspace,
         path: relPath,
         scope,
+        ...(anchor ? { anchor } : {}),
         ...(oldPath ? { oldPath } : {}),
         ...(convId ? { conversationId: convId } : {}),
         ...(turnNum ? { turn: String(turnNum) } : {}),
         ...(full ? { full: '1' } : {}),
       });
       const res = await apiGet<SingleFileDiffResult>(`/api/file-diff?${qs.toString()}`);
-      if (state.workspace !== reqWorkspace || reqGen !== runtime.cacheGen) return;
+      if (state.workspace !== reqWorkspace || reqGen !== runtime.cacheGen || fileDiffSeqByKey.get(key) !== reqSeq) return;
       state.fileDiffCache.set(key, {
         loading: false,
         loadingFull: false,
@@ -287,7 +309,7 @@ import {
         reason: res.reason || '',
       });
     } catch (err) {
-      if (state.workspace !== reqWorkspace || reqGen !== runtime.cacheGen) return;
+      if (state.workspace !== reqWorkspace || reqGen !== runtime.cacheGen || fileDiffSeqByKey.get(key) !== reqSeq) return;
       state.fileDiffCache.set(key, {
         ...(prevEntry || {}),
         loading: false,
@@ -295,8 +317,48 @@ import {
         error: getErrorMessage(err) || t('loadFailed'),
         hunks: prevEntry?.hunks || [],
       });
+    } finally {
+      if (reqGen === runtime.cacheGen && fileDiffSeqByKey.get(key) === reqSeq) {
+        queuedOrFetchingDiffKeys.delete(key);
+      }
     }
     renderFiles();
+  }
+
+  function refetchExpandedFiles(scope: DiffScope, candidateFiles?: DiffFileCard[]): void {
+    const scopeInfo = getActiveScopeInfo();
+    const list = candidateFiles || (scopeInfo.scope === scope ? scopeInfo.allFiles : []);
+    const reqTurn = scope === 'turn' ? activeTurnNumber() : null;
+    const toFetch: Array<{ item: DiffFileCard; key: string }> = [];
+    for (const f of list) {
+      if (!isFileExpanded(scope, f) || getCachedDiff(scope, f)) continue;
+      const key = cardKey(scope, f.path);
+      if (queuedOrFetchingDiffKeys.has(key)) continue;
+      queuedOrFetchingDiffKeys.add(key);
+      toFetch.push({ item: f, key });
+    }
+    if (toFetch.length === 0) return;
+    const reqGen = runtime.cacheGen;
+    const reqWorkspace = state.workspace;
+    let cursor = 0;
+    const runWorker = async (): Promise<void> => {
+      while (cursor < toFetch.length) {
+        if (reqGen !== runtime.cacheGen || state.workspace !== reqWorkspace) {
+          // Newer generation already cleared and repopulated queuedOrFetchingDiffKeys; do NOT delete its keys
+          break;
+        }
+        const entry = toFetch[cursor++];
+        if (scope === 'turn' && activeTurnNumber() !== reqTurn) {
+          queuedOrFetchingDiffKeys.delete(entry.key);
+          continue;
+        }
+        await fetchSingleFileDiff(scope, entry.item.path, { full: false, oldPath: entry.item.oldPath || '' });
+      }
+    };
+    const workers = Math.min(4, toFetch.length);
+    for (let i = 0; i < workers; i++) {
+      void runWorker();
+    }
   }
 
   async function toggleFileDiff(scope: DiffScope, f: DiffFileCard): Promise<void> {
@@ -369,10 +431,11 @@ import {
       const res = await apiGet<ApiDiffResponse>(`/api/diff?${qs.toString()}`);
       if (seq !== runtime.loadSeq) return;
 
+      const wasLoading = state.loading;
       state.loading = false;
       if (res.unchanged) {
         state.etag = res.etag || state.etag;
-        if (force) render();
+        if (force || wasLoading) render();
         return;
       }
 
@@ -386,8 +449,12 @@ import {
       if (res.activeProjectGroupId && state.workspace) {
         state.lastTargetByGroup.set(res.activeProjectGroupId, state.workspace);
       }
-      if (manualTarget && res.workspace !== manualTarget && !(res.targets || []).some((tgt) => tgt.root === manualTarget) && res.diff?.ok !== false) {
-        state.manualTargetByConv.delete(cKey);
+      if (manualTarget) {
+        if (targetOverride && res.workspace && (res.diff?.ok !== false || (res.targets || []).some((tgt) => tgt.root === res.workspace))) {
+          state.manualTargetByConv.set(cKey, res.workspace);
+        } else if (res.workspace !== manualTarget && !(res.targets || []).some((tgt) => tgt.root === manualTarget) && res.diff?.ok !== false) {
+          state.manualTargetByConv.delete(cKey);
+        }
       }
       state.savedIde = res.savedIde || '';
       if (res.prefs) {
@@ -409,12 +476,13 @@ import {
       ensureValidSelectedIde(res.ides || [], res.recommendedIde);
 
       const needCacheReset = prevWorkspace !== state.workspace
-        || prevDiffEtag !== res.diff?.etag
-        || prevTurnEtag !== res.turnView?.etag;
+        || prevDiffEtag !== (res.diff?.etag || '')
+        || prevTurnEtag !== (res.turnView?.etag || '');
 
       if (needCacheReset) {
         runtime.cacheGen++;
         state.fileDiffCache.clear();
+        queuedOrFetchingDiffKeys.clear();
         state.rewindConfirm = null;
         state.openMenuPath = null;
         if (prevWorkspace !== state.workspace) {
@@ -431,13 +499,10 @@ import {
       }
       render();
 
-      // Re-fetch any user-expanded non-inline files so they NEVER get trapped on "加载代码 Diff 中…"
-      if (needCacheReset && prevWorkspace === state.workspace) {
+      // Re-fetch ALL user-expanded uncached files (covers ETag reset, turn switch, and non-Git rewind/undo)
+      if (state.workspace) {
         const active = getActiveScopeInfo();
-        const toRefetch = active.allFiles.filter((f) => isFileExpanded(active.scope, f) && !getCachedDiff(active.scope, f));
-        for (const f of toRefetch.slice(0, 4)) {
-          fetchSingleFileDiff(active.scope, f.path, { full: false, oldPath: f.oldPath || '' });
-        }
+        refetchExpandedFiles(active.scope, active.allFiles);
       }
     } catch (err) {
       if (seq !== runtime.loadSeq) return;
@@ -596,7 +661,11 @@ import {
         scope: scopeInfo.scope,
         ...(convId ? { conversationId: convId } : {}),
         ...(turnNum ? { turnNumber: turnNum } : {}),
-        hideNoise: scopeInfo.scope === 'git' ? Boolean(state.hideNoise && scopeInfo.hiddenNoiseCount > 0) : false,
+        hideNoise: shouldApplyHideNoise({
+          scope: scopeInfo.scope,
+          hideNoise: state.hideNoise,
+          codeFilesCount: state.data?.diff?.codeFilesCount || 0,
+        }) && scopeInfo.hiddenNoiseCount > 0,
       });
       if (res.ok) {
         const msg = res.skippedCount > 0
@@ -702,6 +771,7 @@ import {
       const convId = activeConvId();
       const res = await apiPost<RewindResult>('/api/rewind', {
         workspace: state.workspace,
+        anchor: state.anchorWorkspace || state.clientWorkspace || '',
         scope: cfg.scope,
         conversationId: convId,
         turnNumber: cfg.turnNumber || null,
@@ -743,6 +813,7 @@ import {
       );
       runtime.cacheGen++;
       state.fileDiffCache.clear();
+      queuedOrFetchingDiffKeys.clear();
       state.etag = '';
       await loadDiff({ force: true });
     } catch (err) {
@@ -771,6 +842,7 @@ import {
       showToast({ ok: true, text: activeLang() === 'zh' ? (res.summary || t('toastUndoOk')) : t('toastUndoOk'), cmd: '' }, { autoHideMs: 4500 });
       runtime.cacheGen++;
       state.fileDiffCache.clear();
+      queuedOrFetchingDiffKeys.clear();
       state.etag = '';
       await loadDiff({ force: true });
     } catch (err) {

@@ -66,7 +66,6 @@ const zh = {
   undoPillTitle: '撤销上次时光机回滚（{label}）',
   tellAgyBtn: '告知 Agy',
   closeTip: '关闭提示',
-  close: '关闭',
   statusU: '未跟踪新文件',
   statusD: '已删除',
   statusR: '已重命名',
@@ -75,13 +74,11 @@ const zh = {
   deletedBadge: '已删除',
   generatedBadge: '生成',
   agentTagTitle: '由 Agent 修改',
-  previewBtn: '预览',
   previewBtnTitle: '在 Agy 侧边栏打开内置文件预览',
   ideDiffBtnTitle: '在 {ide} 中打开原生左右对比',
   ideDiffDeletedTitle: '在 {ide} 中查看被删除的内容',
   openBtn: '打开',
   openBtnTitle: '在 {ide} 中打开并定位到首个变更行',
-  openInIdeTitle: '在 {ide} 中打开',
   stackJvm: 'Java / Kotlin',
   stackWeb: 'TypeScript / Web',
   stackPython: 'Python',
@@ -124,9 +121,7 @@ const zh = {
   fullDiffInIde: '在 {ide} 看完整 Diff',
   deletedFileTip: '已删除文件',
   clickJumpLine: '点击跳到第 {line} 行',
-  clickJumpIde: '点击直跳 IDE',
   addLineCommentTip: '对此行添加批注到 Agy',
-  addMethodCommentTip: '对此函数/方法添加批注到 Agy',
   commentTargetPrefix: '批注目标：',
   commentTargetHint: '（将挂到你的下一条 Agy 消息）',
   commentPlaceholder: '写下修改意见，例如：这里边界条件需要处理、或拆成独立函数…',
@@ -147,7 +142,7 @@ const zh = {
   jbAuto: '自动',
   jbAlways: '总带工程',
   jbNever: '仅文件',
-  jbHintAuto: '运行中省略工程目录，冷启动附带（适合单/多工程）',
+  jbHintAuto: '当前工程已在运行中时省略工程目录，冷启动、Worktree 或未打开该工程时自动附带',
   jbHintAlways: '总是附带工程目录，避免已开其他工程时误入 LightEdit',
   jbHintNever: '仅传 --line 与文件路径，完全交由 IDE 自行路由',
   storageUsageLabel: '存储占用',
@@ -177,11 +172,9 @@ const zh = {
   toastSavedInvalidCli: '设置已保存，但以下 CLI 路径不存在或不可执行: {list}',
   toastSaveFailed: '保存失败: {err}',
   toastRefreshFailed: '刷新失败: {err}',
-  toastJumping: '正在跳转到 {ide} ({label})…',
   toastJumped: '已跳转到 {ide} → L{line}',
   toastJumpFailed: '跳转失败: {err}',
   toastJumpErr: '跳转异常: {err}',
-  toastDiffOpening: '正在打开 {ide} 原生对比 ({path})…',
   toastDiffOpened: '已在 {ide} 打开原生对比',
   toastDiffFailed: '打开原生对比失败: {err}',
   toastCallErr: '调用异常: {err}',
@@ -205,7 +198,6 @@ const zh = {
   promptRewindMsg: '我已通过 Agy Diff 时光机回滚了「{label}」{filesPart}，之前的修改不符合预期，请重新分析后换一个方案实现。',
   promptRewindFilesPart: '（涉及 {paths}）',
   promptCommentFallback: '关于 `{path}:{line}` ({label}):\n{text}',
-  changedLineTip: '变更行 L{line}',
 } as const;
 
 export type MessageKey = keyof typeof zh;
@@ -276,7 +268,6 @@ const en: Record<MessageKey, string> = {
   undoPillTitle: 'Undo last rewind ({label})',
   tellAgyBtn: 'Tell Agy',
   closeTip: 'Dismiss',
-  close: 'Close',
   statusU: 'Untracked file',
   statusD: 'Deleted',
   statusR: 'Renamed',
@@ -285,13 +276,11 @@ const en: Record<MessageKey, string> = {
   deletedBadge: 'Deleted',
   generatedBadge: 'Gen',
   agentTagTitle: 'Edited by Agent',
-  previewBtn: 'Preview',
   previewBtnTitle: 'Open in Antigravity built-in file preview',
   ideDiffBtnTitle: 'Open native side-by-side diff in {ide}',
   ideDiffDeletedTitle: 'View deleted content in {ide}',
   openBtn: 'Open',
   openBtnTitle: 'Open in {ide} at first changed line',
-  openInIdeTitle: 'Open in {ide}',
   stackJvm: 'Java / Kotlin',
   stackWeb: 'TypeScript / Web',
   stackPython: 'Python',
@@ -334,9 +323,7 @@ const en: Record<MessageKey, string> = {
   fullDiffInIde: 'Full diff in {ide}',
   deletedFileTip: 'Deleted file',
   clickJumpLine: 'Click to jump to line {line}',
-  clickJumpIde: 'Click to jump in IDE',
   addLineCommentTip: 'Attach review comment on this line to Agy',
-  addMethodCommentTip: 'Attach review comment on this symbol to Agy',
   commentTargetPrefix: 'Comment on: ',
   commentTargetHint: ' (attaches to your next Agy message)',
   commentPlaceholder: 'Write review feedback, e.g. handle edge cases or extract a helper…',
@@ -357,7 +344,7 @@ const en: Record<MessageKey, string> = {
   jbAuto: 'Auto',
   jbAlways: 'Always',
   jbNever: 'File only',
-  jbHintAuto: 'Omits project dir when running; passes it on cold start',
+  jbHintAuto: 'Omits project dir when already open in running IDE; passes it on cold start, worktrees, or unopened projects',
   jbHintAlways: 'Always passes project dir to avoid opening in LightEdit mode',
   jbHintNever: 'Passes only --line and file path; lets the IDE route automatically',
   storageUsageLabel: 'Storage Used',
@@ -387,11 +374,9 @@ const en: Record<MessageKey, string> = {
   toastSavedInvalidCli: 'Saved, but these CLI paths do not exist or are not executable: {list}',
   toastSaveFailed: 'Save failed: {err}',
   toastRefreshFailed: 'Refresh failed: {err}',
-  toastJumping: 'Jumping to {ide} ({label})…',
   toastJumped: 'Jumped to {ide} → L{line}',
   toastJumpFailed: 'Jump failed: {err}',
   toastJumpErr: 'Jump error: {err}',
-  toastDiffOpening: 'Opening native diff in {ide} ({path})…',
   toastDiffOpened: 'Opened native diff in {ide}',
   toastDiffFailed: 'Failed to open diff: {err}',
   toastCallErr: 'Error: {err}',
@@ -415,21 +400,24 @@ const en: Record<MessageKey, string> = {
   promptRewindMsg: 'I rewound "{label}"{filesPart} via Agy Diff because the previous changes did not match expectations. Please reconsider and try a different approach.',
   promptRewindFilesPart: ' ({paths})',
   promptCommentFallback: 'Regarding `{path}:{line}` ({label}):\n{text}',
-  changedLineTip: 'Changed at L{line}',
 };
 
 export const MESSAGES: Record<ResolvedUiLang, Record<MessageKey, string>> = { zh, en };
 
 export function resolveUiLang(prefLang: UiLangPref | string = 'auto'): ResolvedUiLang {
+  const g = globalThis as {
+    location?: { search?: string };
+    navigator?: { language?: string; languages?: readonly string[] };
+  };
   try {
-    const qp = new URLSearchParams(typeof location !== 'undefined' ? location.search : '').get('lang');
+    const qp = new URLSearchParams(g.location?.search || '').get('lang');
     if (qp === 'en' || qp === 'zh') return qp;
   } catch {
     // ignore
   }
   if (prefLang === 'en' || prefLang === 'zh') return prefLang;
-  const nav = typeof navigator !== 'undefined'
-    ? (navigator.language || (Array.isArray(navigator.languages) ? navigator.languages[0] : '') || 'en')
+  const nav = g.navigator
+    ? (g.navigator.language || (Array.isArray(g.navigator.languages) ? g.navigator.languages[0] : '') || 'en')
     : 'en';
   return /^zh\b/i.test(nav) ? 'zh' : 'en';
 }

@@ -21,7 +21,8 @@ export function syncStickyDock({ fromScroll = false }: { fromScroll?: boolean } 
   const spacer = document.getElementById('chrome-spacer');
   if (!shell || !dock || !spacer) return;
 
-  const lockedOpen = Boolean(state.showSettings || state.showWsEditor || state.rewindConfirm);
+  const isTurnRewindConfirm = Boolean(state.rewindConfirm && !state.rewindConfirm.relPath);
+  const lockedOpen = Boolean(state.showSettings || state.showWsEditor || isTurnRewindConfirm);
   const y = window.scrollY || 0;
   const isDocked = dock.classList.contains('is-docked');
 
@@ -66,7 +67,7 @@ export function scheduleHideStickyDock(delayMs = 240): void {
   runtime.dockHideTimer = setTimeout(() => {
     const dock = document.getElementById('chrome-dock');
     if (!dock || !dock.classList.contains('is-docked')) return;
-    if (runtime.dockHovered || runtime.dockFocused || runtime.imeComposing || state.showSettings || state.showWsEditor || state.rewindConfirm) return;
+    if (runtime.dockHovered || runtime.dockFocused || runtime.imeComposing || state.showSettings || state.showWsEditor || (state.rewindConfirm && !state.rewindConfirm.relPath)) return;
     dock.classList.remove('is-revealed');
   }, delayMs);
 }
@@ -140,7 +141,7 @@ export function renderSettingsPanel(): string {
     <div class="settings-head">
       <div class="settings-head-left">
         <span class="settings-title">${esc(t('settingsHeading'))}</span>
-        <span class="version-tag">v2.1</span>
+        <span class="version-tag">v${esc(typeof __AGY_DIFF_VERSION__ === 'string' && __AGY_DIFF_VERSION__ ? __AGY_DIFF_VERSION__ : '2.2.1')}</span>
       </div>
       <button class="btn btn-ghost" id="btn-close-settings" title="${esc(t('settingsCloseTitle'))}">✕</button>
     </div>
@@ -300,7 +301,10 @@ export function renderChromeView(): void {
 
   const turnCount = turnView?.totalFiles || 0;
   const sessionCount = sessionView?.totalFiles || 0;
-  const gitCount = diff?.codeFilesCount ?? diff?.totalFiles ?? 0;
+  const gitCodeCount = diff?.codeFilesCount || 0;
+  const gitCount = (gitCodeCount > 0 && state.hideNoise)
+    ? gitCodeCount
+    : (diff?.totalFiles ?? 0);
 
   const selectedTurnNum = turnView?.selectedTurn?.turnNumber || null;
   const turnSnapMeta = selectedTurnNum ? state.data?.rewindInfo?.turnSnapshots?.[selectedTurnNum] : null;

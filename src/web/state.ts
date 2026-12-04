@@ -1,4 +1,12 @@
 import { evaluateIdeMismatch, type IdeMismatchInfo } from '../shared/ide-fit.ts';
+import {
+  computeActiveTurnNumber,
+  filterFileCards,
+  makeCardKey,
+  pathToFileUri,
+  uriToPath,
+} from '../shared/web-pure.ts';
+export { pathToFileUri, uriToPath };
 import type {
   ApiDiffFullResponse,
   CustomIdeConfig,
@@ -302,41 +310,6 @@ export function syncDocLang(): void {
   }
 }
 
-export function uriToPath(uri: unknown): string {
-  const str = String(uri || '');
-  if (str.startsWith('file://')) {
-    try {
-      const u = new URL(str);
-      const decodedPath = decodeURIComponent(u.pathname || '');
-      if (u.hostname && u.hostname.toLowerCase() !== 'localhost') {
-        return `//${u.hostname}${decodedPath}`;
-      }
-      return /^\/[A-Za-z]:\//.test(decodedPath) ? decodedPath.slice(1) : decodedPath;
-    } catch {
-      // fallback below
-    }
-  }
-  const raw = str.replace(/^file:\/\//, '');
-  try {
-    const decoded = decodeURIComponent(raw);
-    return /^\/[A-Za-z]:\//.test(decoded) ? decoded.slice(1) : decoded;
-  } catch {
-    return raw;
-  }
-}
-
-export function pathToFileUri(absPath: string): string {
-  const posix = String(absPath || '').replace(/\\/g, '/');
-  // Handle Windows UNC paths (`//server/share/...` -> `file://server/share/...`) cleanly
-  if (posix.startsWith('//') && !posix.startsWith('///')) {
-    const encodedUnc = encodeURIComponent(posix.slice(2)).replace(/%2F/g, '/').replace(/%3A/gi, ':');
-    return `file://${encodedUnc}`;
-  }
-  const prefixed = /^[A-Za-z]:\//.test(posix) ? `/${posix}` : posix;
-  const encoded = encodeURIComponent(prefixed).replace(/%2F/g, '/').replace(/%3A/gi, ':');
-  return `file://${encoded}`;
-}
-
 export function joinWorkspacePath(ws: string, rel: string): string {
   const cleanWs = String(ws || '').replace(/[\\/]+$/, '');
   const cleanRel = String(rel || '').replace(/^[\\/]+/, '');
@@ -496,6 +469,7 @@ export function hasActiveSelection(): boolean {
 
 export function canBackgroundRefresh(): boolean {
   return state.autoRefresh
+    && !state.loading
     && !state.showSettings
     && !state.showWsEditor
     && !state.commentTarget
@@ -526,12 +500,11 @@ export function activeConvId(): string {
 }
 
 export function activeTurnNumber(): number | null {
-  return state.selectedTurn || state.data?.turnView?.selectedTurn?.turnNumber || null;
+  return computeActiveTurnNumber(state.data?.turnView?.selectedTurn?.turnNumber, state.selectedTurn);
 }
 
 export function cardKey(scope: DiffScope, relPath: string): string {
-  const turnTag = scope === 'turn' ? String(activeTurnNumber() || 'latest') : '0';
-  return `${scope}:${turnTag}:${relPath}`;
+  return makeCardKey(scope, relPath, activeTurnNumber());
 }
 
 export function isFileExpanded(scope: DiffScope, f: DiffFileCard): boolean {
@@ -587,18 +560,11 @@ export function getActiveScopeInfo(): ActiveScopeInfo {
 }
 
 export function getFilteredFiles(scopeInfo: ActiveScopeInfo): DiffFileCard[] {
-  const q = state.filterQuery.trim().toLowerCase();
-  const diff = state.data?.diff;
-  const applyHideNoise = scopeInfo.scope === 'git' && state.hideNoise && !q && (diff?.codeFilesCount || 0) > 0;
-  return scopeInfo.allFiles.filter((f) => {
-    if (applyHideNoise && (f.isGenerated || f.isDeleted)) return false;
-    if (!q) return true;
-    if (f.path.toLowerCase().includes(q)) return true;
-    return (f.methods || []).some((m) =>
-      m.name.toLowerCase().includes(q)
-      || (m.className || '').toLowerCase().includes(q)
-      || (m.params || '').toLowerCase().includes(q),
-    );
+  return filterFileCards(scopeInfo.allFiles, {
+    scope: scopeInfo.scope,
+    filterQuery: state.filterQuery,
+    hideNoise: state.hideNoise,
+    codeFilesCount: state.data?.diff?.codeFilesCount || 0,
   });
 }
 

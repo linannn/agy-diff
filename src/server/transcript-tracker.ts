@@ -1,6 +1,7 @@
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileStemOf, lineMatchesSymbol, splitTextLines } from '../shared/text-utils.ts';
 import type {
   AstSymbol,
   ChangedMethodSummary,
@@ -17,6 +18,7 @@ import { highlightHunks } from './highlighter.ts';
 import { annotateHunksWithSymbols } from './hunk-annotator.ts';
 import { canonicalizePath, resolvePathInsideRoot } from './path-safety.ts';
 import { loadAgentEditsState } from './prefs-store.ts';
+import { discoverSessionAppDataDirs } from './runtime-utils.ts';
 import { isDirectMemberOfRoot } from './worktree-discovery.ts';
 
 const ID_RE = /^[0-9a-f-]{8,}$/i;
@@ -30,7 +32,7 @@ const AGY_FAST_SERVER = 'agy-fast_fast';
 const TOOL_ERROR_PREFIX_RE = /^(?:Error|Failed|Cannot|Unable|Invalid|Permission denied)\b/i;
 const TOOL_ERROR_BODY_RE = /(?:target not found|does not exist|already exists|not found in file|no match|failed to edit|failed to write)/i;
 const EDIT_OK_RE = /Made \d+ replacements? in (.+?) starting at line (\d+)/;
-const WRITE_OK_RE = /^(?:Created|Updated|Wrote|Appended|Overwrote)\b/i;
+const WRITE_OK_RE = /^(?:Created|Updated|Wrote|Appended|Overwrote|Successfully (?:created|wrote|updated|replaced|edited|applied))\b/i;
 const APPLY_EDITS_OK_RE = /^Applied edits to (\d+) file\(s\)(?: \((\d+) unchanged\))?:/;
 const APPLY_EDITS_PARTIAL_RE = /^Partial edit applied \((\d+)\/(\d+) file\(s\) written(?:, (\d+) unchanged)?; (\d+) file\(s\) failed/;
 const APPLY_EDITS_DRY_RUN_RE = /^(?:Dry run validated \d+ file\(s\)|Partial dry-run \()/;
@@ -39,6 +41,7 @@ const APPLY_EDITS_ROLLBACK_INCOMPLETE_RE = /^Write failed \(rollback incomplete\
 
 export interface TranscriptEditOp {
   callId: string;
+  groupId?: string;
   tool: 'edit_file' | 'apply_edits_hunk';
   absPath: string;
   rawPath: string;
@@ -51,12 +54,15 @@ export interface TranscriptEditOp {
   cwdGuessed?: boolean;
   resolved: boolean;
   failed: boolean;
+  fifoFailed?: boolean;
+  fifoResolved?: boolean;
   uncertain?: boolean;
   createdAt: string;
 }
 
 export interface TranscriptWriteOp {
   callId: string;
+  groupId?: string;
   tool: 'write_file' | 'apply_edits_create';
   absPath: string;
   rawPath: string;
@@ -68,6 +74,8 @@ export interface TranscriptWriteOp {
   cwdGuessed?: boolean;
   resolved: boolean;
   failed: boolean;
+  fifoFailed?: boolean;
+  fifoResolved?: boolean;
   uncertain?: boolean;
   createdAt: string;
 }
@@ -115,6 +123,8 @@ interface TranscriptParserState {
   turnCounter: number;
   pendingEditOps: TranscriptOp[];
   pendingApplyEditsBatches: PendingApplyEditsBatch[];
+  hasOtherToolsInStep: boolean;
+  synthGroupCounter: number;
   parsed: ParsedConversationTurns | null;
 }
 
@@ -131,33 +141,8 @@ export function invalidateTranscriptCache(conversationId = ''): void {
   }
 }
 
-function splitTextLines(content: string): string[] {
-  const s = String(content ?? '');
-  if (!s) return [];
-  const trimmed = s.endsWith('\r\n') ? s.slice(0, -2) : (s.endsWith('\n') ? s.slice(0, -1) : s);
-  return trimmed.split(/\r?\n/);
-}
-
 function findAppDataDirs(): string[] {
-  const dirs: string[] = [];
-  if (process.env.ANTIGRAVITY_APP_DATA_DIR && existsSync(join(process.env.ANTIGRAVITY_APP_DATA_DIR, 'brain'))) {
-    dirs.push(process.env.ANTIGRAVITY_APP_DATA_DIR);
-  }
-  const execData = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
-  if (execData) {
-    for (let d = execData; d !== dirname(d); d = dirname(d)) {
-      if (basename(d) === 'sidecar_data') {
-        const appData = dirname(d);
-        if (existsSync(join(appData, 'brain')) && !dirs.includes(appData)) dirs.push(appData);
-        break;
-      }
-    }
-  }
-  const fallback = join(homedir(), '.gemini', 'antigravity');
-  if (existsSync(join(fallback, 'brain')) && !dirs.includes(fallback)) {
-    dirs.push(fallback);
-  }
-  return dirs;
+  return discoverSessionAppDataDirs().filter((dir) => existsSync(join(dir, 'brain')));
 }
 
 function locateTranscriptFile(conversationId: string): string | null {
@@ -196,6 +181,24 @@ function unquoteArg(val: unknown): unknown {
       return JSON.parse(val);
     } catch {
       return val;
+    }
+  }
+  return val;
+}
+
+function isJsonStringEncoded(val: unknown): boolean {
+  return typeof val === 'string' && val.length >= 2 && val.startsWith('"') && val.endsWith('"');
+}
+
+function readTextArg(val: unknown, protoJsonEncoded: boolean): string {
+  if (val === undefined || val === null) return '';
+  if (typeof val !== 'string') return String(val);
+  if (protoJsonEncoded && isJsonStringEncoded(val)) {
+    try {
+      const parsed: unknown = JSON.parse(val);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      // fall through to raw string
     }
   }
   return val;
@@ -831,12 +834,6 @@ function findAllLinesInCurrentFile(fileText: string, needle: string, maxMatches 
   return lines;
 }
 
-function fileStemOf(relPath: string): string {
-  const base = basename(relPath);
-  const dot = base.lastIndexOf('.');
-  return dot > 0 ? base.slice(0, dot) : base;
-}
-
 function isInsideRoot(rootCanon: string, absPath: string): boolean {
   return isDirectMemberOfRoot(rootCanon, absPath);
 }
@@ -886,20 +883,28 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
   if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
     parserState.pendingEditOps = [];
     parserState.pendingApplyEditsBatches = [];
+    parserState.hasOtherToolsInStep = false;
     for (const tc of step.tool_calls) {
       const name = tc?.name;
       const args = tc?.args || {};
       const callId = tc?.id || tc?.call_id || '';
-      if (name === 'edit_file') {
-        const rawPath = String(unquoteArg(args.Path || args.path || args.TargetFile) || '').trim();
-        const rawTarget = String(unquoteArg(args.Target) ?? '');
-        const rawReplacement = String(unquoteArg(args.Replacement) ?? '');
+      const groupId = callId || `__g_${++parserState.synthGroupCounter}`;
+      if (name === 'edit_file' || name === 'replace_file_content') {
+        const rawPathArg = args.Path || args.path || args.TargetFile;
+        const protoJsonEncoded = isJsonStringEncoded(rawPathArg);
+        const rawPath = String(unquoteArg(rawPathArg) || '').trim();
+        const rawTarget = readTextArg(args.Target ?? args.TargetContent, protoJsonEncoded);
+        const rawReplacement = readTextArg(args.Replacement ?? args.ReplacementContent, protoJsonEncoded);
         const target = rawTarget.slice(0, MAX_OP_TEXT_LEN);
         const replacement = rawReplacement.slice(0, MAX_OP_TEXT_LEN);
+        const rawStart = Number(unquoteArg(args.StartLine));
+        const startLineHint = Number.isFinite(rawStart) && rawStart > 0 ? Math.floor(rawStart) : null;
+        const replaceAll = unquoteArg(args.AllowMultiple) === true;
         if (rawPath && isAbsolute(rawPath)) {
           const absPath = canonicalizePath(rawPath);
           const op: TranscriptEditOp = {
             callId,
+            groupId,
             tool: 'edit_file',
             absPath,
             rawPath,
@@ -907,7 +912,8 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
             replacement,
             targetTruncated: rawTarget.length > MAX_OP_TEXT_LEN,
             replacementTruncated: rawReplacement.length > MAX_OP_TEXT_LEN,
-            startLineHint: null,
+            startLineHint,
+            ...(replaceAll ? { replaceAll: true } : {}),
             resolved: false,
             failed: false,
             createdAt: step.created_at || '',
@@ -915,9 +921,47 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
           parserState.currentTurn.ops.push(op);
           parserState.pendingEditOps.push(op);
         }
-      } else if (name === 'write_file') {
-        const rawPath = String(unquoteArg(args.Path || args.path) || '').trim();
-        const rawContent = String(unquoteArg(args.Content) ?? '');
+      } else if (name === 'multi_replace_file_content') {
+        const rawPath = String(unquoteArg(args.TargetFile || args.Path || args.path) || '').trim();
+        const parsedChunks = parseMaybeJsonValue(args.ReplacementChunks);
+        const chunks = Array.isArray(parsedChunks) ? parsedChunks : [];
+        if (rawPath && isAbsolute(rawPath) && chunks.length > 0) {
+          const absPath = canonicalizePath(rawPath);
+          for (const rawChunk of chunks) {
+            if (!rawChunk || typeof rawChunk !== 'object') continue;
+            const chunk = rawChunk as Record<string, unknown>;
+            const rawTarget = readTextArg(chunk.TargetContent ?? chunk.Target, false);
+            const rawReplacement = readTextArg(chunk.ReplacementContent ?? chunk.Replacement, false);
+            const rawStart = Number(unquoteArg(chunk.StartLine));
+            const startLineHint = Number.isFinite(rawStart) && rawStart > 0 ? Math.floor(rawStart) : null;
+            const replaceAll = unquoteArg(chunk.AllowMultiple) === true;
+            const op: TranscriptEditOp = {
+              callId,
+              groupId,
+              tool: 'edit_file',
+              absPath,
+              rawPath,
+              target: rawTarget.slice(0, MAX_OP_TEXT_LEN),
+              replacement: rawReplacement.slice(0, MAX_OP_TEXT_LEN),
+              targetTruncated: rawTarget.length > MAX_OP_TEXT_LEN,
+              replacementTruncated: rawReplacement.length > MAX_OP_TEXT_LEN,
+              startLineHint,
+              ...(replaceAll ? { replaceAll: true } : {}),
+              resolved: false,
+              failed: false,
+              createdAt: step.created_at || '',
+            };
+            parserState.currentTurn.ops.push(op);
+            parserState.pendingEditOps.push(op);
+          }
+        }
+      } else if (name === 'write_file' || name === 'write_to_file') {
+        const rawPathArg = args.Path || args.path || args.TargetFile;
+        const protoJsonEncoded = isJsonStringEncoded(rawPathArg);
+        const rawPath = String(unquoteArg(rawPathArg) || '').trim();
+        const rawContent = unquoteArg(args.EmptyFile) === true
+          ? ''
+          : readTextArg(args.Content ?? args.CodeContent, protoJsonEncoded);
         const content = rawContent.slice(0, MAX_OP_TEXT_LEN);
         const overwrite = unquoteArg(args.Overwrite) === true;
         const append = unquoteArg(args.Append) === true;
@@ -925,6 +969,7 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
           const absPath = canonicalizePath(rawPath);
           const op: TranscriptWriteOp = {
             callId,
+            groupId,
             tool: 'write_file',
             absPath,
             rawPath,
@@ -942,6 +987,9 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
         }
       } else {
         const aeCall = extractApplyEditsCall(tc);
+        if (!aeCall) {
+          parserState.hasOtherToolsInStep = true;
+        }
         if (aeCall) {
           const fallbackCwd = parserState.fallbackCwd || '';
           const expandedCallCwd = expandHomePath(aeCall.cwd);
@@ -1082,74 +1130,231 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
 
     if (parserState.pendingEditOps.length === 0) return;
 
-    const trimmed = envelope.body;
+    const trimmed = envelope.unwrapped;
     const stepCallId = step.tool_call_id || step.call_id || '';
     const anyOpHasCallId = parserState.pendingEditOps.some((op) => Boolean(op.callId));
 
-    const matchPending = (pathHint = '', { allowFifo = true }: { allowFifo?: boolean } = {}): TranscriptOp | null => {
+    const expandOpGroup = (
+      anchor: TranscriptOp,
+      { includeFifoFailed = false, includeFifoResolved = false }: { includeFifoFailed?: boolean; includeFifoResolved?: boolean } = {},
+    ): TranscriptOp[] => {
+      if (!anchor.groupId) return [anchor];
+      return parserState.pendingEditOps.filter(
+        (op) => op.groupId === anchor.groupId
+          && (!op.resolved || (includeFifoFailed && op.fifoFailed) || (includeFifoResolved && op.fifoResolved)),
+      );
+    };
+
+    const matchPendingGroup = (
+      pathHint = '',
+      {
+        allowFifo = true,
+        allowRecoverFifoFailed = false,
+        allowRecoverFifoResolved = false,
+        preferTool,
+      }: {
+        allowFifo?: boolean;
+        allowRecoverFifoFailed?: boolean;
+        allowRecoverFifoResolved?: boolean;
+        preferTool?: TranscriptOp['tool'];
+      } = {},
+    ): { targets: TranscriptOp[]; usedFifo: boolean } => {
       if (stepCallId) {
-        const byId = parserState.pendingEditOps.find((op) => !op.resolved && op.callId === stepCallId);
-        if (byId) return byId;
+        const byId = parserState.pendingEditOps.filter(
+          (op) => (!op.resolved || (allowRecoverFifoResolved && op.fifoResolved)) && op.callId === stepCallId,
+        );
+        if (byId.length > 0) return { targets: byId, usedFifo: false };
         // Never fall through to a DIFFERENT tool_call_id when parallel calls carry IDs!
-        if (anyOpHasCallId) return null;
+        if (anyOpHasCallId) return { targets: [], usedFifo: false };
       }
       if (pathHint) {
         const canonHint = canonicalizePath(pathHint);
         const byPath = parserState.pendingEditOps.find(
-          (op) => !op.resolved && (op.absPath === canonHint || op.rawPath === pathHint),
+          (op) => (!op.resolved
+            || (allowRecoverFifoFailed && op.fifoFailed)
+            || (allowRecoverFifoResolved && op.fifoResolved))
+            && (op.absPath === canonHint || op.rawPath === pathHint),
         );
-        if (byPath) return byPath;
+        if (byPath) {
+          return {
+            targets: expandOpGroup(byPath, {
+              includeFifoFailed: allowRecoverFifoFailed,
+              includeFifoResolved: allowRecoverFifoResolved,
+            }),
+            usedFifo: false,
+          };
+        }
       }
-      if (!allowFifo) return null;
-      return parserState.pendingEditOps.find((op) => !op.resolved) || null;
+      if (!allowFifo) return { targets: [], usedFifo: false };
+      const preferred = preferTool
+        ? parserState.pendingEditOps.find((op) => !op.resolved && op.tool === preferTool)
+        : undefined;
+      const first = preferred || parserState.pendingEditOps.find((op) => !op.resolved);
+      return first ? { targets: expandOpGroup(first), usedFifo: true } : { targets: [], usedFifo: false };
     };
 
-    // 1. Check explicit success patterns BEFORE error patterns
-    const editOk = EDIT_OK_RE.exec(content);
+    const explicitErrFlag = step.is_error === true
+      || /^error$/i.test(String(step.status || ''))
+      || envelope.hadStepErrorPrefix;
+    const hasUnresolvedApplyEdits = (parserState.pendingApplyEditsBatches || []).some((b) => !b.resolved);
+    const canUsePathlessFifo = (!stepCallId || !anyOpHasCallId)
+      && !parserState.hasOtherToolsInStep
+      && !hasUnresolvedApplyEdits;
+
+    const transferDisplacedFifo = (displacedFailed: boolean, displacedResolved: boolean): void => {
+      if (displacedFailed && !anyOpHasCallId && !parserState.hasOtherToolsInStep && !hasUnresolvedApplyEdits) {
+        const nextOp = parserState.pendingEditOps.find((op) => !op.resolved);
+        if (nextOp) {
+          for (const op of expandOpGroup(nextOp)) {
+            op.failed = true;
+            op.fifoFailed = true;
+            op.fifoResolved = false;
+            op.resolved = true;
+          }
+        }
+      } else if (displacedResolved && !parserState.hasOtherToolsInStep && !hasUnresolvedApplyEdits) {
+        const preferred = parserState.pendingEditOps.find((op) => !op.resolved && op.tool === 'write_file');
+        const nextOp = preferred || parserState.pendingEditOps.find((op) => !op.resolved);
+        if (nextOp) {
+          for (const op of expandOpGroup(nextOp)) {
+            op.failed = false;
+            op.fifoFailed = false;
+            op.fifoResolved = true;
+            op.resolved = true;
+          }
+        }
+      }
+    };
+
+    // 1. Check explicit success patterns BEFORE error patterns (never treat explicit error steps as success)
+    const editOk = !explicitErrFlag ? EDIT_OK_RE.exec(content) : null;
     if (editOk) {
       const matchedPath = editOk[1].trim();
       const lineNum = Number(editOk[2]);
-      const targetOp = matchPending(matchedPath);
-      if (targetOp) {
-        if (Number.isFinite(lineNum) && lineNum > 0) targetOp.startLineHint = lineNum;
+      const { targets, usedFifo } = matchPendingGroup(matchedPath, {
+        allowFifo: canUsePathlessFifo,
+        allowRecoverFifoFailed: true,
+        allowRecoverFifoResolved: true,
+        preferTool: 'edit_file',
+      });
+      const displacedFailed = !usedFifo && targets.some((op) => op.fifoFailed);
+      const displacedResolved = !usedFifo && targets.some((op) => op.fifoResolved);
+      for (const targetOp of targets) {
+        if (targets.length === 1 && Number.isFinite(lineNum) && lineNum > 0) targetOp.startLineHint = lineNum;
+        targetOp.failed = false;
+        targetOp.fifoFailed = false;
+        targetOp.fifoResolved = usedFifo;
         targetOp.resolved = true;
       }
+      transferDisplacedFifo(displacedFailed, displacedResolved);
       return;
     }
 
-    if (WRITE_OK_RE.test(trimmed)) {
-      const targetOp = matchPending('', { allowFifo: !stepCallId || !anyOpHasCallId });
-      if (targetOp) targetOp.resolved = true;
+    const matchesPathWithBoundary = (text: string, targetPath: string): boolean => {
+      if (!text || !targetPath) return false;
+      let pos = 0;
+      while ((pos = text.indexOf(targetPath, pos)) !== -1) {
+        const before = pos > 0 ? text[pos - 1] : '';
+        const endIdx = pos + targetPath.length;
+        const after = endIdx < text.length ? text[endIdx] : '';
+        const beforeOk = !before || /[\s"'`(:,[{]/.test(before);
+        const afterOk = !after
+          || /[\s"'`),:;\]}!?]/.test(after)
+          || (after === '.' && (endIdx + 1 >= text.length || /\s/.test(text[endIdx + 1])));
+        if (beforeOk && afterOk) return true;
+        pos = endIdx;
+      }
+      return false;
+    };
+
+    const findBestPathMatch = (
+      { includeFifoFailed = false, includeFifoResolved = false }: { includeFifoFailed?: boolean; includeFifoResolved?: boolean } = {},
+    ): TranscriptOp | null => {
+      let best: TranscriptOp | null = null;
+      let bestLen = -1;
+      for (const op of parserState.pendingEditOps) {
+        if (op.resolved && !(includeFifoFailed && op.fifoFailed) && !(includeFifoResolved && op.fifoResolved)) continue;
+        let matchedLen = -1;
+        if (matchesPathWithBoundary(content, op.rawPath)) matchedLen = Math.max(matchedLen, op.rawPath.length);
+        if (matchesPathWithBoundary(content, op.absPath)) matchedLen = Math.max(matchedLen, op.absPath.length);
+        if (matchedLen > bestLen) {
+          best = op;
+          bestLen = matchedLen;
+        }
+      }
+      return best;
+    };
+
+    if (!explicitErrFlag && (WRITE_OK_RE.test(trimmed) || WRITE_OK_RE.test(envelope.body))) {
+      let targets: TranscriptOp[] = [];
+      let usedFifo = false;
+      if (stepCallId && anyOpHasCallId) {
+        targets = parserState.pendingEditOps.filter((op) => (!op.resolved || op.fifoResolved) && op.callId === stepCallId);
+      } else {
+        const pathHit = findBestPathMatch({ includeFifoFailed: true, includeFifoResolved: true });
+        if (pathHit) {
+          targets = expandOpGroup(pathHit, { includeFifoFailed: true, includeFifoResolved: true });
+        } else {
+          const matched = matchPendingGroup('', { allowFifo: canUsePathlessFifo, preferTool: 'write_file' });
+          targets = matched.targets;
+          usedFifo = matched.usedFifo;
+        }
+      }
+      const displacedFailed = !usedFifo && targets.some((op) => op.fifoFailed);
+      const displacedResolved = !usedFifo && targets.some((op) => op.fifoResolved);
+      for (const targetOp of targets) {
+        targetOp.failed = false;
+        targetOp.fifoFailed = false;
+        targetOp.fifoResolved = usedFifo;
+        targetOp.resolved = true;
+      }
+      transferDisplacedFifo(displacedFailed, displacedResolved);
       return;
     }
 
     // 2. Check errors — scoped strictly to matching callId or explicit path/short error message
-    const explicitErrFlag = step.is_error === true || step.status === 'error';
     const looksLikeShortError = trimmed.length > 0
       && trimmed.length <= 400
       && (TOOL_ERROR_PREFIX_RE.test(trimmed) || TOOL_ERROR_BODY_RE.test(trimmed));
 
     if (explicitErrFlag || looksLikeShortError) {
       if (stepCallId && anyOpHasCallId) {
-        const byId = parserState.pendingEditOps.find((op) => !op.resolved && op.callId === stepCallId);
-        if (byId) {
-          byId.failed = true;
-          byId.resolved = true;
+        const byId = parserState.pendingEditOps.filter((op) => (!op.resolved || op.fifoResolved) && op.callId === stepCallId);
+        const displacedResolved = byId.some((op) => op.fifoResolved);
+        for (const op of byId) {
+          op.failed = true;
+          op.fifoResolved = false;
+          op.resolved = true;
         }
+        transferDisplacedFifo(false, displacedResolved);
         return;
       }
-      // Without matching callId, only mark an op failed if its path appears in the error text
-      const pathMatch = parserState.pendingEditOps.find(
-        (op) => !op.resolved && (content.includes(op.rawPath) || content.includes(op.absPath)),
-      );
+      // Without matching callId, only mark an op group failed if its path appears in the error text
+      // (including ops tentatively resolved or failed by an earlier pathless FIFO receipt).
+      const pathMatch = findBestPathMatch({ includeFifoFailed: true, includeFifoResolved: true });
       if (pathMatch) {
-        pathMatch.failed = true;
-        pathMatch.resolved = true;
-      } else if (explicitErrFlag && !anyOpHasCallId) {
+        const group = expandOpGroup(pathMatch, { includeFifoFailed: true, includeFifoResolved: true });
+        const displacedFifoFailed = group.some((op) => op.fifoFailed);
+        const displacedFifoSuccess = group.some((op) => op.fifoResolved);
+        for (const op of group) {
+          op.failed = true;
+          op.fifoFailed = false;
+          op.fifoResolved = false;
+          op.resolved = true;
+        }
+        // If this failed op had absorbed an earlier pathless FIFO failure or success, transfer that
+        // tentative attribution to the next unresolved sibling op.
+        transferDisplacedFifo(displacedFifoFailed, displacedFifoSuccess);
+      } else if (explicitErrFlag && !anyOpHasCallId && !parserState.hasOtherToolsInStep && !hasUnresolvedApplyEdits) {
+        // Only fall back to pathless FIFO failure when no parallel non-edit tools or apply_edits batches ran in the same step
         const nextOp = parserState.pendingEditOps.find((op) => !op.resolved);
         if (nextOp) {
-          nextOp.failed = true;
-          nextOp.resolved = true;
+          for (const op of expandOpGroup(nextOp)) {
+            op.failed = true;
+            op.fifoFailed = true;
+            op.fifoResolved = false;
+            op.resolved = true;
+          }
         }
       }
     }
@@ -1208,6 +1413,8 @@ export function parseConversationTurns(
         turnCounter: 0,
         pendingEditOps: [],
         pendingApplyEditsBatches: [],
+        hasOtherToolsInStep: false,
+        synthGroupCounter: 0,
         parsed: null,
       };
 
@@ -1284,16 +1491,6 @@ export function parseConversationTurns(
   return parsed;
 }
 
-function lineMatchesSymbol(l: DiffLine, sym: AstSymbol, addedLinesSet: Set<number> | null): boolean {
-  const ln = l.newLine ?? l.anchorNewLine;
-  if (ln == null || !Number.isFinite(ln)) return false;
-  if (l.type === 'del') {
-    if (ln === sym.startLine) return Boolean(addedLinesSet && addedLinesSet.has(sym.startLine));
-    return ln > sym.startLine && ln <= sym.endLine;
-  }
-  return ln >= sym.startLine && ln <= sym.endLine;
-}
-
 async function buildFileCardFromOps(
   absPath: string,
   ops: TranscriptOp[],
@@ -1361,17 +1558,19 @@ async function buildFileCardFromOps(
       } else if (op.overwrite) {
         label = '整文件重写';
       }
-      hunks.push({
-        header: `@@ -0,0 +${startLn},${writeLines.length} @@ (${label})`,
-        oldStart: 0,
-        newStart: startLn,
-        lines: writeLines.map((text, idx) => ({
-          type: 'add',
-          oldLine: null,
-          newLine: startLn + idx,
-          text,
-        })),
-      });
+      if (writeLines.length > 0) {
+        hunks.push({
+          header: `@@ -0,0 +${startLn},${writeLines.length} @@ (${label})`,
+          oldStart: 0,
+          newStart: startLn,
+          lines: writeLines.map((text, idx) => ({
+            type: 'add',
+            oldLine: null,
+            newLine: startLn + idx,
+            text,
+          })),
+        });
+      }
     }
   }
 
@@ -1381,7 +1580,7 @@ async function buildFileCardFromOps(
   let lang = '';
   const stem = fileStemOf(relPath);
 
-  if (exists && currentContent) {
+  if (exists && currentContent && hunks.length > 0) {
     try {
       const ast = await extractAstSymbols(currentContent, absPath);
       astEngine = ast.engine;
@@ -1440,7 +1639,7 @@ async function buildFileCardFromOps(
   }
 
   let previewDiff: FileDiffPayload | null = null;
-  if (includePreview) {
+  if (includePreview && hunks.length > 0) {
     let totalDiffLines = 0;
     for (const h of hunks) totalDiffLines += h.lines.length;
     let remaining = previewLines;
@@ -1570,13 +1769,14 @@ export async function buildTurnView(
   }
 
   const files: DiffFileCard[] = [];
-  let idx = 0;
+  let inlinedCount = 0;
   for (const [absPath, ops] of fileMap.entries()) {
-    files.push(await buildFileCardFromOps(absPath, ops, rootCanon, {
+    const card = await buildFileCardFromOps(absPath, ops, rootCanon, {
       previewLines,
-      includePreview: idx < inlinePreviewFiles,
-    }));
-    idx++;
+      includePreview: inlinedCount < inlinePreviewFiles,
+    });
+    files.push(card);
+    if (card.previewDiff) inlinedCount++;
   }
 
   return {
@@ -1617,9 +1817,10 @@ export async function getTurnSingleFileDiff(
     .filter((t) => t.ops.length > 0);
   if (scopedTurns.length === 0) return null;
 
-  const chosenTurn = (requestedTurnNumber
+  const chosenTurn = requestedTurnNumber
     ? scopedTurns.find((t) => t.turnNumber === Number(requestedTurnNumber))
-    : null) || scopedTurns[scopedTurns.length - 1];
+    : scopedTurns[scopedTurns.length - 1];
+  if (!chosenTurn) return null;
 
   const matchingOps: TranscriptOp[] = [];
   let matchedAbs = '';
@@ -1635,7 +1836,16 @@ export async function getTurnSingleFileDiff(
     previewLines: full ? 4000 : 200,
     includePreview: true,
   });
-  return { ok: true, path: card.path, ...(card.previewDiff || {}) };
+  return {
+    ok: true,
+    path: card.path,
+    hunks: [],
+    totalLines: 0,
+    shownLines: 0,
+    truncated: false,
+    omittedLines: 0,
+    ...(card.previewDiff || {}),
+  };
 }
 
 /**
@@ -1668,13 +1878,14 @@ export async function buildSessionFallbackFiles(
   }
 
   const cards: DiffFileCard[] = [];
-  let idx = 0;
+  let inlinedCount = 0;
   for (const [absPath, ops] of opsByAbs.entries()) {
-    cards.push(await buildFileCardFromOps(absPath, ops, rootCanon, {
+    const card = await buildFileCardFromOps(absPath, ops, rootCanon, {
       previewLines,
-      includePreview: idx < inlinePreviewFiles,
-    }));
-    idx++;
+      includePreview: inlinedCount < inlinePreviewFiles,
+    });
+    cards.push({ ...card, committedFallback: true });
+    if (card.previewDiff) inlinedCount++;
   }
   return cards;
 }
@@ -1712,7 +1923,16 @@ export async function getSessionSingleFileDiff(
     previewLines: full ? 4000 : 200,
     includePreview: true,
   });
-  return { ok: true, path: card.path, ...(card.previewDiff || {}) };
+  return {
+    ok: true,
+    path: card.path,
+    hunks: [],
+    totalLines: 0,
+    shownLines: 0,
+    truncated: false,
+    omittedLines: 0,
+    ...(card.previewDiff || {}),
+  };
 }
 
 /**

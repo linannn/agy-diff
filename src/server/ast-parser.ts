@@ -1,4 +1,5 @@
-import { existsSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Parser from 'web-tree-sitter';
@@ -31,6 +32,7 @@ export interface AstExtractionResult {
 
 let initPromise: Promise<void> | null = null;
 const languageCache = new Map<string, Parser.Language | null>();
+const languageLoading = new Map<string, Promise<Parser.Language | null>>();
 const parseCache = new Map<string, { key: string; result: AstExtractionResult }>();
 
 function findWasmFile(filename: string): string | null {
@@ -67,20 +69,29 @@ async function ensureInit(): Promise<void> {
 
 async function getLanguage(lang: string): Promise<Parser.Language | null> {
   if (languageCache.has(lang)) return languageCache.get(lang) ?? null;
-  try {
-    await ensureInit();
-    const wasmPath = findWasmFile(`tree-sitter-${lang}.wasm`);
-    if (!wasmPath) {
-      languageCache.set(lang, null);
+  const inflight = languageLoading.get(lang);
+  if (inflight) return inflight;
+
+  const task = (async (): Promise<Parser.Language | null> => {
+    try {
+      await ensureInit();
+      const wasmPath = findWasmFile(`tree-sitter-${lang}.wasm`);
+      if (!wasmPath) {
+        languageCache.set(lang, null);
+        return null;
+      }
+      const loaded = await Parser.Language.load(wasmPath);
+      languageCache.set(lang, loaded);
+      return loaded;
+    } catch (err) {
+      console.warn(`[ast-parser] failed to load language ${lang}:`, err instanceof Error ? err.message : err);
       return null;
+    } finally {
+      languageLoading.delete(lang);
     }
-    const loaded = await Parser.Language.load(wasmPath);
-    languageCache.set(lang, loaded);
-    return loaded;
-  } catch (err) {
-    console.warn(`[ast-parser] failed to load language ${lang}:`, err instanceof Error ? err.message : err);
-    return null;
-  }
+  })();
+  languageLoading.set(lang, task);
+  return task;
 }
 
 function compactText(text: unknown, maxLen = 72): string {
@@ -405,16 +416,10 @@ export async function extractAstSymbols(sourceText: string, absPath: string): Pr
   const lang = EXT_TO_LANG[ext];
   if (!lang || !sourceText) return { engine: 'none', lang: ext || 'text', symbols: [] };
 
-  let cacheKey = '';
-  try {
-    const st = statSync(absPath);
-    cacheKey = `${st.mtimeMs}:${st.size}:${sourceText.length}:${sourceText.slice(0, 32)}:${sourceText.slice(-32)}`;
-    const hit = parseCache.get(absPath);
-    if (hit && hit.key === cacheKey) {
-      return hit.result;
-    }
-  } catch {
-    // ignore stat failure (e.g. in-memory test)
+  const cacheKey = `${lang}:${createHash('sha1').update(sourceText).digest('hex')}`;
+  const hit = parseCache.get(absPath);
+  if (hit && hit.key === cacheKey) {
+    return hit.result;
   }
 
   const language = await getLanguage(lang);

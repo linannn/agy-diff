@@ -1,22 +1,24 @@
 import {
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import type { AgentEditsState, StorageCleanupResult, StorageStats } from '../shared/types.ts';
-import { canonicalizePath } from './path-safety.ts';
-import { getAllDataDirs, loadPrefs, resolveFallbackDataDir } from './prefs-store.ts';
+import { getAllDataDirs, loadPrefs } from './prefs-store.ts';
 import { invalidateRewindCaches, type UndoRecord } from './rewind-engine.ts';
+import {
+  atomicWriteJson,
+  atomicWriteText,
+  buildLiveSessionsSnapshot,
+  withAsyncDirLock,
+  type LiveSessionsSnapshot,
+} from './runtime-utils.ts';
 import { invalidateTranscriptCache } from './transcript-tracker.ts';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -40,102 +42,6 @@ interface RawIndexEntry {
   [key: string]: unknown;
 }
 
-interface LiveSessionsSnapshot {
-  liveIds: Set<string>;
-}
-
-function isExistingDirectory(dirPath: string): boolean {
-  if (!dirPath || typeof dirPath !== 'string' || dirPath.includes('\0')) return false;
-  try {
-    return statSync(dirPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function discoverSessionAppDataDirs(targetDataDirs: string[] = []): string[] {
-  const explicit = String(process.env.ANTIGRAVITY_APP_DATA_DIR || '').trim();
-  const candidates: string[] = [];
-  if (explicit) candidates.push(explicit);
-
-  const dirsToCheck = targetDataDirs.length > 0 ? targetDataDirs : getAllDataDirs();
-  const fallbackCanon = canonicalizePath(resolveFallbackDataDir());
-  let includesSharedFallback = false;
-
-  for (const dataDir of dirsToCheck) {
-    if (canonicalizePath(dataDir) === fallbackCanon) includesSharedFallback = true;
-    const parent1 = dirname(dataDir);
-    if (basename(parent1) === 'plugin_data') {
-      candidates.push(dirname(parent1));
-    }
-    for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
-      if (basename(d) === 'sidecar_data') {
-        candidates.push(dirname(d));
-        break;
-      }
-    }
-  }
-
-  // Only restrict to explicit/derived host stores when cleaning isolated per-host data dirs, never for shared fallback cache
-  if (explicit && !includesSharedFallback) {
-    return [...new Set(candidates.filter(Boolean))];
-  }
-
-  for (const name of ['antigravity', 'antigravity-cli', 'antigravity-ide']) {
-    candidates.push(join(homedir(), '.gemini', name));
-  }
-  return [...new Set(candidates.filter(Boolean))];
-}
-
-function buildLiveSessionsSnapshot(targetDataDirs: string[] = []): LiveSessionsSnapshot | null {
-  const appDirs = discoverSessionAppDataDirs(targetDataDirs);
-  let foundSessionStore = false;
-  const liveIds = new Set<string>();
-
-  for (const appDir of appDirs) {
-    const convDir = join(appDir, 'conversations');
-    if (isExistingDirectory(convDir)) {
-      let entries: string[];
-      try {
-        entries = readdirSync(convDir);
-      } catch {
-        // Fail closed: never infer session deletion when a store directory cannot be read
-        return null;
-      }
-      foundSessionStore = true;
-      for (const name of entries) {
-        const id = name.replace(/\.(?:db(?:-wal|-shm)?|pb|json)$/i, '');
-        if (UUID_RE.test(id)) liveIds.add(id.toLowerCase());
-      }
-    }
-
-    const brainDir = join(appDir, 'brain');
-    if (isExistingDirectory(brainDir)) {
-      let entries: string[];
-      try {
-        entries = readdirSync(brainDir);
-      } catch {
-        // Fail closed: never infer session deletion when a brain directory cannot be read
-        return null;
-      }
-      for (const name of entries) {
-        if (!UUID_RE.test(name)) continue;
-        const entryDir = join(brainDir, name);
-        if (
-          existsSync(join(entryDir, '.system_generated'))
-          || existsSync(join(entryDir, 'transcript_full.jsonl'))
-          || existsSync(join(entryDir, 'transcript.jsonl'))
-        ) {
-          foundSessionStore = true;
-          liveIds.add(name.toLowerCase());
-        }
-      }
-    }
-  }
-
-  return foundSessionStore ? { liveIds } : null;
-}
-
 function isConversationDeleted(
   convId: string | undefined,
   liveSnapshot: LiveSessionsSnapshot | null,
@@ -149,63 +55,12 @@ function isConversationDeleted(
   return !liveSnapshot.liveIds.has(id.toLowerCase());
 }
 
-function atomicWriteText(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-  try {
-    writeFileSync(tmp, content, { encoding: 'utf-8', mode: 0o600 });
-    renameSync(tmp, filePath);
-  } catch (err) {
-    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw err;
-  }
-}
-
-function atomicWriteJson(filePath: string, obj: unknown): void {
-  atomicWriteText(filePath, JSON.stringify(obj, null, 2) + '\n');
-}
-
-function tryAcquireLock(lockFile: string): number | null {
-  try {
-    return openSync(lockFile, 'wx', 0o600);
-  } catch (err: unknown) {
-    const e = err as { code?: string };
-    if (e?.code === 'EEXIST') {
-      try {
-        const st = statSync(lockFile);
-        if (Date.now() - st.mtimeMs > STALE_LOCK_MS) {
-          rmSync(lockFile, { force: true });
-          return openSync(lockFile, 'wx', 0o600);
-        }
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
-}
-
 async function withDirLock(
   dir: string,
   { waitMs = 0 }: { waitMs?: number } = {},
   fn: () => Promise<void>,
 ): Promise<boolean> {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const lockFile = join(dir, '.rewind-gc.lock');
-  const deadline = Date.now() + waitMs;
-  let fd = tryAcquireLock(lockFile);
-  while (fd === null && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 25));
-    fd = tryAcquireLock(lockFile);
-  }
-  if (fd === null) return false;
-  try {
-    await fn();
-    return true;
-  } finally {
-    try { closeSync(fd); } catch { /* ignore */ }
-    try { rmSync(lockFile, { force: true }); } catch { /* ignore */ }
-  }
+  return withAsyncDirLock(dir, { waitMs, staleLockMs: STALE_LOCK_MS }, fn);
 }
 
 function safeFileSize(filePath: string): number {
@@ -402,13 +257,11 @@ export async function runStorageCleanup({
   const deletedSessionIds = new Set<string>();
 
   // Step 1: Acquire per-dir locks and clean local metadata, diff-cache, and stale temp files
-  const lockedDirs: string[] = [];
   const dirState = new Map<string, DirCleanupState>();
 
   for (const dir of dirs) {
     if (!existsSync(dir)) continue;
     const locked = await withDirLock(dir, { waitMs: isManual ? 400 : 0 }, async () => {
-      lockedDirs.push(dir);
 
       // 1a. Clean root stale `.tmp.*` files
       try {

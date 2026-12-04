@@ -8,6 +8,7 @@ import {
   CUSTOM_IDE_PRESETS,
   apiPost,
   cardKey,
+  effectiveScope,
   ensureValidSelectedIde,
   getCachedDiff,
   getErrorMessage,
@@ -37,8 +38,9 @@ export interface DelegatedEventActions {
   openSettingsDrawer: () => void;
   triggerStorageClean: () => Promise<void>;
   fetchSingleFileDiff: (scope: DiffScope, relPath: string, opts?: { full?: boolean; oldPath?: string }) => Promise<void>;
+  refetchExpandedFiles: (scope: DiffScope, candidateFiles?: DiffFileCard[]) => void;
   toggleFileDiff: (scope: DiffScope, f: DiffFileCard) => Promise<void>;
-  triggerJump: (file: string, line: number, label?: string) => Promise<void>;
+  triggerJump: (file: string, line: number) => Promise<void>;
   triggerIdeDiff: (relPath: string, oldPath?: string) => Promise<void>;
   triggerOpenAllDiff: () => Promise<void>;
   openInAgy: (absPath: string) => void;
@@ -66,6 +68,7 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
     openSettingsDrawer,
     triggerStorageClean,
     fetchSingleFileDiff,
+    refetchExpandedFiles,
     toggleFileDiff,
     triggerJump,
     triggerIdeDiff,
@@ -163,30 +166,43 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
     }
   });
 
-  // Close open file action popover on Escape
+  const closeOpenFileMenuInPlace = (): void => {
+    state.openMenuPath = null;
+    rootEl.querySelectorAll('.file-menu-popover').forEach((el) => el.remove());
+    rootEl.querySelectorAll('.file-card.has-menu-open').forEach((el) => el.classList.remove('has-menu-open'));
+    rootEl.querySelectorAll('.file-btn-more.active').forEach((el) => {
+      el.classList.remove('active');
+      el.setAttribute('aria-expanded', 'false');
+    });
+  };
+
+  // Close open file action popover on Escape or any click outside `.file-menu-wrap` (including blank viewport / toasts)
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && state.openMenuPath) {
-      state.openMenuPath = null;
-      renderFiles();
+      closeOpenFileMenuInPlace();
     }
   });
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (!state.openMenuPath) return;
+      const target = e.target;
+      const el = target instanceof Element ? target : (target instanceof Node ? target.parentElement : null);
+      if (el?.closest('.file-menu-wrap')) return;
+      closeOpenFileMenuInPlace();
+    },
+    true,
+  );
 
   // Single delegated click handler for all buttons, switches, cards, hunks, and diff lines
   rootEl.addEventListener('click', async (e) => {
     const target = e.target;
     if (!(target instanceof Element)) return;
 
-    const hadOpenMenu = Boolean(state.openMenuPath);
-    const clickedInsideMenu = Boolean(target.closest('.file-menu-wrap'));
-    if (hadOpenMenu && !clickedInsideMenu) {
-      state.openMenuPath = null;
-    }
-
     const btn = target.closest(
       'button, [role="switch"], [data-toggle-file], [data-toggle-section], [data-ide-diff-rel], [data-jump-file]',
     );
     if (!btn) {
-      if (hadOpenMenu && !clickedInsideMenu) renderFiles();
       return;
     }
 
@@ -354,11 +370,9 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
       return;
     }
     if (btn.id === 'btn-hide-noise') {
-      const hadConfirm = Boolean(state.rewindConfirm);
       state.hideNoise = !state.hideNoise;
       state.rewindConfirm = null;
-      if (hadConfirm) render();
-      else renderFiles();
+      render();
       return;
     }
     if (btn.id === 'btn-comment-cancel') {
@@ -411,6 +425,7 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
       state.rewindConfirm = null;
       state.openMenuPath = null;
       render();
+      refetchExpandedFiles(effectiveScope());
       return;
     }
 
@@ -430,6 +445,7 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
           fileCount: tv.totalFiles || 0,
           hasExactSnapshot: Boolean(state.data?.rewindInfo?.turnSnapshots?.[turnNum]?.hasExactSnapshot),
         };
+        window.scrollTo({ top: 0 });
       }
       render();
       return;
@@ -462,7 +478,7 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
     const rewindFilePath = btn.getAttribute('data-rewind-file');
     if (rewindFilePath && runtime.renderCtx.scopeInfo) {
       e.stopPropagation();
-      state.openMenuPath = null;
+      closeOpenFileMenuInPlace();
       if (state.loading) return;
       const f = runtime.renderCtx.fileByPath.get(rewindFilePath);
       if (!f) return;
@@ -533,26 +549,13 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
         state.commentTarget = null;
         renderFiles();
       } else {
-        const toFetch: DiffFileCard[] = [];
         for (const f of list) {
           const k = cardKey(scope, f.path);
           state.collapsedByUser.delete(k);
           state.expandedByUser.add(k);
-          if (!getCachedDiff(scope, f)) toFetch.push(f);
         }
         renderFiles();
-        if (toFetch.length > 0) {
-          const reqGen = runtime.cacheGen;
-          let cursor = 0;
-          const runWorker = async (): Promise<void> => {
-            while (cursor < toFetch.length && reqGen === runtime.cacheGen) {
-              const item = toFetch[cursor++];
-              await fetchSingleFileDiff(scope, item.path, { full: false, oldPath: item.oldPath || '' });
-            }
-          };
-          const workers = Math.min(4, toFetch.length);
-          for (let i = 0; i < workers; i++) runWorker();
-        }
+        refetchExpandedFiles(scope, list);
       }
       return;
     }
@@ -593,7 +596,6 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
       triggerJump(
         jumpFile,
         Number(btn.getAttribute('data-jump-line')) || 1,
-        btn.getAttribute('data-jump-label') || '',
       );
     }
   });

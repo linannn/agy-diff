@@ -1,4 +1,4 @@
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,10 +32,13 @@ async function buildBundle() {
     platform: 'browser',
     target: ['es2022'],
     minify: true,
+    define: {
+      __AGY_DIFF_VERSION__: JSON.stringify(PKG_VERSION),
+    },
     outfile: join(SIDECAR_OUT, 'app.js'),
   });
 
-  // 2. Bundle backend into single minified ESM file (keep sidecar_sdk external — injected by Antigravity runtime)
+  // 2. Bundle backend into single minified ESM file (keep sidecar_sdk & node:sqlite external)
   await esbuild.build({
     entryPoints: [join(ROOT, 'src', 'server', 'main.ts')],
     bundle: true,
@@ -43,7 +46,7 @@ async function buildBundle() {
     platform: 'node',
     target: ['node20'],
     minify: true,
-    external: ['sidecar_sdk'],
+    external: ['sidecar_sdk', 'node:sqlite'],
     outfile: join(SIDECAR_OUT, 'main.mjs'),
     banner: {
       js: `import { createRequire as __createRequire } from 'node:module'; import { fileURLToPath as __fileURLToPath } from 'node:url'; import { dirname as __pathDirname } from 'node:path'; const require = __createRequire(import.meta.url); const __filename = __fileURLToPath(import.meta.url); const __dirname = __pathDirname(__filename);`,
@@ -128,7 +131,15 @@ function installPlugin() {
   }
   cpSync(join(ROOT, 'assets', 'logo.svg'), join(PLUGIN_DIR, 'assets', 'logo.svg'));
   if (existsSync(join(ROOT, 'assets', 'screenshots'))) {
-    cpSync(join(ROOT, 'assets', 'screenshots'), join(PLUGIN_DIR, 'assets', 'screenshots'), {
+    const destShots = join(PLUGIN_DIR, 'assets', 'screenshots');
+    mkdirSync(destShots, { recursive: true });
+    const srcShots = new Set(readdirSync(join(ROOT, 'assets', 'screenshots')));
+    for (const existing of readdirSync(destShots)) {
+      if (!srcShots.has(existing)) {
+        rmSync(join(destShots, existing), { force: true });
+      }
+    }
+    cpSync(join(ROOT, 'assets', 'screenshots'), destShots, {
       recursive: true,
       force: true,
     });

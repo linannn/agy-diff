@@ -106,6 +106,7 @@ const LANG_MODULES: Record<ShikiLangId, LanguageRegistration[]> = {
 
 let hlPromise: Promise<HighlighterCore> | null = null;
 const loadedLangs = new Set<ShikiLangId>();
+const loadingLangs = new Map<ShikiLangId, Promise<void>>();
 const hunkHtmlCache = new Map<string, string[]>(); // sha1 -> string[]
 
 async function getHighlighterForLang(lang: ShikiLangId): Promise<HighlighterCore | null> {
@@ -123,8 +124,18 @@ async function getHighlighterForLang(lang: ShikiLangId): Promise<HighlighterCore
   if (!loadedLangs.has(lang)) {
     const mod = LANG_MODULES[lang];
     if (!mod) return null;
-    await hl.loadLanguage(mod);
-    loadedLangs.add(lang);
+    let pending = loadingLangs.get(lang);
+    if (!pending) {
+      pending = Promise.resolve(hl.loadLanguage(mod))
+        .then(() => {
+          loadedLangs.add(lang);
+        })
+        .finally(() => {
+          loadingLangs.delete(lang);
+        });
+      loadingLangs.set(lang, pending);
+    }
+    await pending;
   }
   return hl;
 }
