@@ -751,8 +751,114 @@ export async function run(ctx: TestContext): Promise<void> {
   const itaUndo = await undoRewind({ workspace: rwRepo, undoId: itaRw.undoId });
   assert.equal(itaUndo.ok, true, `Intent-to-add undo failed: ${itaUndo.error}`);
   assert.equal(readFileSync(itaFile, 'utf-8'), 'export const intentAdded = 1;\n', 'Undo must restore intent-to-add file contents');
+  const itaStatusRestored = execFileSync('git', ['status', '--porcelain=v1', '--', 'intent-new.ts'], { cwd: rwRepo, encoding: 'utf-8' });
+  assert.equal(itaStatusRestored.slice(0, 2), ' A', 'Undo must preserve intent-to-add status " A" instead of staged "AM"');
+  const itaCachedDiff = execFileSync('git', ['diff', '--cached', '--name-only', '--', 'intent-new.ts'], { cwd: rwRepo, encoding: 'utf-8' }).trim();
+  assert.equal(itaCachedDiff, '', 'Undo of intent-to-add file must keep git diff --cached empty');
   execFileSync('git', ['rm', '-f', '--ignore-unmatch', 'intent-new.ts'], { cwd: rwRepo, stdio: 'ignore' });
   rmSync(itaFile, { force: true });
+
+  // D01: Unconfirmed write_file followed by user draft + confirmed edit_file in the same turn must NEVER use the unconfirmed snapshot to delete the user draft
+  const mixedConv = 'd3333333-2222-4333-8444-555555555555';
+  const mixedLogs = join(tempAppData, 'brain', mixedConv, '.system_generated', 'logs');
+  mkdirSync(mixedLogs, { recursive: true });
+  const mixedSnapFile = join(rwRepo, 'unconf-then-edit-snap.ts');
+  const mixedRevFile = join(rwRepo, 'unconf-then-edit-rev.ts');
+  const mixedTs = Date.now();
+  for (const [id, file] of [['mixed-unconf-w1', mixedSnapFile], ['mixed-unconf-w2', mixedRevFile]] as const) {
+    execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+      cwd: tempRoot,
+      input: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: mixedConv,
+        workspacePaths: [rwRepo],
+        toolCall: { id, name: 'write_file', args: { Path: file } },
+      }),
+      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+      encoding: 'utf-8',
+    });
+  }
+  // User manually creates both drafts after the unconfirmed writes
+  writeFileSync(mixedSnapFile, 'export const draft = "user work";\n', 'utf-8');
+  writeFileSync(mixedRevFile, 'export const draft = "user rev work";\n', 'utf-8');
+  // Confirmed edit on mixedSnapFile captures its own PreToolUse snapshot; mixedRevFile has no snapshot for its confirmed edit
+  execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+    cwd: tempRoot,
+    input: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: mixedConv,
+      workspacePaths: [rwRepo],
+      toolCall: { id: 'mixed-conf-e1', name: 'edit_file', args: { Path: mixedSnapFile } },
+    }),
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    encoding: 'utf-8',
+  });
+  writeFileSync(mixedSnapFile, 'export const draft = "agent edit";\n', 'utf-8');
+  writeFileSync(mixedRevFile, 'export const draft = "agent rev edit";\n', 'utf-8');
+  writeFileSync(
+    join(mixedLogs, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(mixedTs - 500).toISOString(), content: 'Unconfirmed write then confirmed edit' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(mixedTs + 100).toISOString(),
+        tool_calls: [
+          { id: 'mixed-unconf-w1', name: 'write_file', args: { Path: canonicalizePath(mixedSnapFile), Content: 'agent draft\n' } },
+          { id: 'mixed-conf-e1', name: 'edit_file', args: { Path: canonicalizePath(mixedSnapFile), Target: '"user work"', Replacement: '"agent edit"' } },
+          { id: 'mixed-unconf-w2', name: 'write_file', args: { Path: canonicalizePath(mixedRevFile), Content: 'agent rev draft\n' } },
+          { id: 'mixed-conf-e2', name: 'edit_file', args: { Path: canonicalizePath(mixedRevFile), Target: '"user rev work"', Replacement: '"agent rev edit"' } },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'mixed-conf-e1', content: `Made 1 replacement in ${canonicalizePath(mixedSnapFile)} starting at line 1` }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'mixed-conf-e2', content: `Made 1 replacement in ${canonicalizePath(mixedRevFile)} starting at line 1` }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateRewindCaches();
+  const mixedSnapRw = await rewindChanges({ workspace: rwRepo, scope: 'turn', conversationId: mixedConv, turnNumber: 1, relPath: 'unconf-then-edit-snap.ts' });
+  assert.equal(mixedSnapRw.ok, true, `Confirmed edit rewind with snapshot failed: ${mixedSnapRw.error}`);
+  assert.equal(existsSync(mixedSnapFile), true, 'User draft must NOT be deleted when an earlier write_file was unconfirmed');
+  assert.equal(readFileSync(mixedSnapFile, 'utf-8'), 'export const draft = "user work";\n');
+  const mixedRevRw = await rewindChanges({ workspace: rwRepo, scope: 'turn', conversationId: mixedConv, turnNumber: 1, relPath: 'unconf-then-edit-rev.ts' });
+  assert.equal(mixedRevRw.ok, true, `Confirmed edit rewind without snapshot failed: ${mixedRevRw.error}`);
+  assert.equal(existsSync(mixedRevFile), true, 'User draft must NOT be deleted via earlier unconfirmed snapshot fallback');
+  assert.equal(readFileSync(mixedRevFile, 'utf-8'), 'export const draft = "user rev work";\n');
+  rmSync(mixedSnapFile, { force: true });
+  rmSync(mixedRevFile, { force: true });
+
+  // D04 (POSIX): Undo must detect chmod changes made after rewind and refuse to clobber the new executable bit
+  if (process.platform !== 'win32') {
+    const chmodUndoFile = join(rwRepo, 'chmod-after-rewind.sh');
+    writeFileSync(chmodUndoFile, '#!/bin/sh\necho head\n', { encoding: 'utf-8', mode: 0o644 });
+    chmodSync(chmodUndoFile, 0o644);
+    execFileSync('git', ['add', 'chmod-after-rewind.sh'], { cwd: rwRepo });
+    execFileSync('git', ['commit', '-m', 'add chmod undo test'], { cwd: rwRepo, stdio: 'ignore' });
+    writeFileSync(chmodUndoFile, '#!/bin/sh\necho dirty\n', 'utf-8');
+    const chmodUndoRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'chmod-after-rewind.sh' });
+    assert.equal(chmodUndoRw.ok, true, `Rewind before chmod test failed: ${chmodUndoRw.error}`);
+    assert.ok(chmodUndoRw.undoId);
+    chmodSync(chmodUndoFile, 0o755);
+    const chmodUndoBlocked = await undoRewind({ workspace: rwRepo, undoId: chmodUndoRw.undoId });
+    assert.equal(chmodUndoBlocked.ok, false, 'Undo must refuse to overwrite post-rewind chmod changes');
+    assert.ok(chmodUndoBlocked.error?.includes('权限发生变动'), `Expected permission conflict error, got: ${chmodUndoBlocked.error}`);
+    assert.equal(statSync(chmodUndoFile).mode & 0o777, 0o755, 'User-set 0755 mode must remain intact after blocked Undo');
+    chmodSync(chmodUndoFile, 0o644);
+  }
+
+  // D08: Sidecar saveUndoRecord must respect `.rewind-gc.lock` and roll back disk changes instead of writing unlocked
+  const lockProbeContent = 'export function compute(x: number) {\n  return x + 999;\n}\n';
+  writeFileSync(rwExisting, lockProbeContent, 'utf-8');
+  const sidecarLockPath = join(tempDataDir, '.rewind-gc.lock');
+  writeFileSync(sidecarLockPath, 'held-by-test', 'utf-8');
+  try {
+    const lockedSaveRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'service.ts' });
+    assert.equal(lockedSaveRw.ok, false, 'Rewind must fail safely when storage lock stays held past waitMs');
+    assert.ok(lockedSaveRw.error?.includes('正被占用'), `Expected lock contention error, got: ${lockedSaveRw.error}`);
+    assert.equal(readFileSync(rwExisting, 'utf-8'), lockProbeContent, 'Disk file must be restored when Undo record persistence cannot acquire lock');
+  } finally {
+    rmSync(sidecarLockPath, { force: true });
+    execFileSync('git', ['checkout', '--', 'service.ts'], { cwd: rwRepo, stdio: 'ignore' });
+  }
 
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }

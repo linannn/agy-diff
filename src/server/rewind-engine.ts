@@ -41,6 +41,7 @@ export interface GitIndexState {
   existed: boolean;
   mode?: string;
   oid?: string;
+  intentToAdd?: boolean;
 }
 
 export interface RewindCheckpointEntry {
@@ -65,6 +66,7 @@ export interface UndoBackupFileEntry {
   mode: number;
   postExisted?: boolean;
   postHash?: string | null;
+  postMode?: number;
   gitRoot?: string;
   gitRel?: string;
   preIndex?: GitIndexState;
@@ -130,18 +132,22 @@ function getPrimaryStorageDir(): string {
 
 let undoStoreMutex: Promise<void> = Promise.resolve();
 
-async function withUndoStoreLock<T>(storageDir: string, fn: () => T | Promise<T>): Promise<T> {
+async function withUndoStoreLock<T>(
+  storageDir: string,
+  fn: () => T | Promise<T>,
+  { waitMs = 1500 }: { waitMs?: number } = {},
+): Promise<T> {
   const prev = undoStoreMutex;
   let release!: () => void;
   undoStoreMutex = new Promise<void>((r) => { release = r; });
   await prev;
   try {
     let result!: T;
-    const locked = await withAsyncDirLock(storageDir, { waitMs: 600 }, async () => {
+    const locked = await withAsyncDirLock(storageDir, { waitMs }, async () => {
       result = await fn();
     });
     if (!locked) {
-      result = await fn();
+      throw new Error('存储目录正被占用，请稍后重试');
     }
     return result;
   } finally {
@@ -486,6 +492,17 @@ export function computeFirstOpEndMs(fileOps: TranscriptOp[]): number {
   return 0;
 }
 
+function selectConfirmedTurnOps(fileOps: TranscriptOp[]): {
+  confirmedOps: TranscriptOp[];
+  hasPriorUnconfirmed: boolean;
+} {
+  const confirmedOps = fileOps.filter((o) => o.resolved);
+  return {
+    confirmedOps,
+    hasPriorUnconfirmed: confirmedOps.length > 0 && confirmedOps[0] !== fileOps[0],
+  };
+}
+
 export function findEarliestCheckpointForTurn(
   entries: RewindCheckpointEntry[],
   { conversationId, canonAbs, firstCallId = '', callIds = null, firstOpEndMs = 0, window }: FindCheckpointOptions,
@@ -598,14 +615,16 @@ export function getRewindInfo(
     let snapFiles = 0;
     for (const [absPath, fileOps] of opsByAbs.entries()) {
       if (seenInLaterTurns.has(absPath)) laterOverlapCount++;
-      const callIds = new Set(fileOps.map((o) => o.callId).filter(Boolean));
+      const { confirmedOps, hasPriorUnconfirmed } = selectConfirmedTurnOps(fileOps);
+      if (confirmedOps.length === 0) continue;
+      const callIds = new Set(confirmedOps.map((o) => o.callId).filter(Boolean));
       const ckpt = findEarliestCheckpointForTurn(entriesByAbs.get(absPath) || [], {
         conversationId,
         canonAbs: absPath,
-        firstCallId: fileOps[0]?.callId || '',
+        firstCallId: confirmedOps[0]?.callId || '',
         callIds,
-        firstOpEndMs: computeFirstOpEndMs(fileOps),
-        window: win,
+        firstOpEndMs: computeFirstOpEndMs(confirmedOps),
+        window: hasPriorUnconfirmed ? null : win,
       });
       if (ckpt) snapFiles++;
     }
@@ -924,7 +943,7 @@ async function readGitIndexEntry(rootCanon: string, relPath: string): Promise<Re
 function gitIndexStateEquals(a: GitIndexState, b: GitIndexState): boolean {
   if (a.existed !== b.existed) return false;
   if (!a.existed) return true;
-  return a.mode === b.mode && a.oid === b.oid;
+  return a.mode === b.mode && a.oid === b.oid && Boolean(a.intentToAdd) === Boolean(b.intentToAdd);
 }
 
 async function restoreGitIndexEntry(
@@ -937,6 +956,14 @@ async function restoreGitIndexEntry(
       await execFileAsync(
         'git',
         ['--literal-pathspecs', 'rm', '--cached', '--ignore-unmatch', '-q', '--', relPath],
+        { cwd: rootCanon, timeout: 3000 },
+      );
+      return { ok: true };
+    }
+    if (target.intentToAdd) {
+      await execFileAsync(
+        'git',
+        ['--literal-pathspecs', 'add', '-N', '-f', '--', relPath],
         { cwd: rootCanon, timeout: 3000 },
       );
       return { ok: true };
@@ -1034,6 +1061,7 @@ type RewindPlan =
       gitRoot?: string;
       gitRel?: string;
       unstageAfter?: boolean;
+      preIntentToAdd?: boolean;
     };
 
 /**
@@ -1135,18 +1163,19 @@ export async function rewindChanges({
           skipped.push({ path: checked.relPath, reason: '批量编辑尚未确认该文件的落盘状态（或回滚不完整），为防误改已跳过' });
           continue;
         }
-        if (!fileOps.some((o) => o.resolved)) {
+        const { confirmedOps, hasPriorUnconfirmed } = selectConfirmedTurnOps(fileOps);
+        if (confirmedOps.length === 0) {
           skipped.push({ path: checked.relPath, reason: '本轮工具调用尚未确认落盘，为防误删或误改已跳过' });
           continue;
         }
-        const callIds = new Set(fileOps.map((o) => o.callId).filter(Boolean));
+        const callIds = new Set(confirmedOps.map((o) => o.callId).filter(Boolean));
         const ckpt = findEarliestCheckpointForTurn(convEntries, {
           conversationId,
           canonAbs: checked.absPath,
-          firstCallId: fileOps[0]?.callId || '',
+          firstCallId: confirmedOps[0]?.callId || '',
           callIds,
-          firstOpEndMs: computeFirstOpEndMs(fileOps),
-          window: win,
+          firstOpEndMs: computeFirstOpEndMs(confirmedOps),
+          window: hasPriorUnconfirmed ? null : win,
         });
 
         if (ckpt) {
@@ -1173,11 +1202,11 @@ export async function rewindChanges({
             });
           }
         } else {
-          if (fileOps.some((o) => o.cwdGuessed)) {
+          if (confirmedOps.some((o) => o.cwdGuessed)) {
             skipped.push({ path: checked.relPath, reason: '缺少会话原始工作区记录且无 PreToolUse 精确快照，为防误改其他工作树已跳过' });
             continue;
           }
-          const rev = applyReversePatchOps(checked.absPath, fileOps);
+          const rev = applyReversePatchOps(checked.absPath, confirmedOps);
           if (!rev.ok) {
             skipped.push({ path: checked.relPath, reason: rev.reason || '无法安全还原' });
             continue;
@@ -1299,6 +1328,7 @@ export async function rewindChanges({
             action: 'delete',
             source: 'git-untracked',
             unstageAfter: statusRes.xy[0] === 'A' || statusRes.xy === ' A',
+            preIntentToAdd: statusRes.xy === ' A',
           });
         } else {
           return {
@@ -1341,7 +1371,10 @@ export async function rewindChanges({
         };
       }
       if (idxRes.state) {
-        preIndexByAbs.set(plan.absPath, { gitRoot: gRoot, gitRel: gRel, state: idxRes.state });
+        const state: GitIndexState = plan.action === 'delete' && plan.preIntentToAdd && idxRes.state.existed
+          ? { ...idxRes.state, intentToAdd: true }
+          : idxRes.state;
+        preIndexByAbs.set(plan.absPath, { gitRoot: gRoot, gitRel: gRel, state });
       }
     }
 
@@ -1355,6 +1388,7 @@ export async function rewindChanges({
       {
         postExisted: boolean;
         postHash: string | null;
+        postMode?: number;
         gitRoot?: string;
         gitRel?: string;
         preIndex?: GitIndexState;
@@ -1400,10 +1434,19 @@ export async function rewindChanges({
               }
             }
           }
+          let postMode: number | undefined;
+          if (process.platform !== 'win32') {
+            try {
+              postMode = lstatSync(plan.absPath).mode & 0o777;
+            } catch {
+              postMode = writeMode & 0o777;
+            }
+          }
           restoredFiles.push({ path: plan.relPath, source: plan.source });
           postStateByAbs.set(plan.absPath, {
             postExisted: true,
             postHash: createHash('sha256').update(plan.buffer).digest('hex'),
+            ...(typeof postMode === 'number' ? { postMode } : {}),
             ...(indexMeta || {}),
           });
         } else if (plan.action === 'delete') {
@@ -1593,6 +1636,14 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
               error: `撤销已中止：${checked.relPath} 在回滚后有新的编辑内容，为防覆盖已取消撤销`,
             };
           }
+          if (process.platform !== 'win32' && typeof f.postMode === 'number' && checked.stat) {
+            if ((checked.stat.mode & 0o777) !== (f.postMode & 0o777)) {
+              return {
+                ok: false,
+                error: `撤销已中止：${checked.relPath} 在回滚后权限发生变动，为防覆盖已取消撤销`,
+              };
+            }
+          }
         }
       }
       if (f.gitRoot && f.gitRel && f.preIndex && f.postIndex) {
@@ -1625,8 +1676,9 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
     const remainingEntries: UndoBackupFileEntry[] = [];
     for (const op of verifiedOps) {
       let indexRestored = false;
+      const deferIntentToAddIndex = Boolean(op.existed && op.origEntry.preIndex?.intentToAdd);
       try {
-        if (op.origEntry.gitRoot && op.origEntry.gitRel && op.origEntry.preIndex) {
+        if (!deferIntentToAddIndex && op.origEntry.gitRoot && op.origEntry.gitRel && op.origEntry.preIndex) {
           const idxRes = await restoreGitIndexEntry(op.origEntry.gitRoot, op.origEntry.gitRel, op.origEntry.preIndex);
           if (!idxRes.ok) {
             throw new Error(idxRes.error || '恢复 Git 暂存区失败');
@@ -1644,6 +1696,16 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
           atomicWriteBuffer(op.absPath, op.buf, op.mode);
           didRestore = true;
         }
+        if (deferIntentToAddIndex && op.origEntry.gitRoot && op.origEntry.gitRel && op.origEntry.preIndex) {
+          const idxRes = await restoreGitIndexEntry(op.origEntry.gitRoot, op.origEntry.gitRel, op.origEntry.preIndex);
+          if (!idxRes.ok) {
+            if (op.origEntry.postExisted === false && existsSync(op.absPath)) {
+              try { rmSync(op.absPath, { force: true }); } catch { /* ignore */ }
+            }
+            throw new Error(idxRes.error || '恢复 Git 暂存区失败');
+          }
+          indexRestored = true;
+        }
         if (didDelete) deletedFiles.push(op.relPath);
         else if (didRestore) restoredFiles.push(op.relPath);
         else if (op.origEntry.preIndex) restoredFiles.push(op.relPath);
@@ -1660,19 +1722,24 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
       return { ok: false, error: `撤销写入失败: ${failedFiles[0].reason}` };
     }
 
-    await withUndoStoreLock(storageDir, () => {
-      undoFileCache.delete(join(storageDir, 'rewind-undo.json'));
-      const latestRecords = loadUndoRecords();
-      const latestIdx = latestRecords.findIndex((r) => r && r.undoId === undoId);
-      if (latestIdx >= 0) {
-        if (remainingEntries.length > 0) {
-          latestRecords[latestIdx] = { ...latestRecords[latestIdx], consumed: false, files: remainingEntries };
-        } else {
-          latestRecords[latestIdx] = { ...latestRecords[latestIdx], consumed: true };
+    try {
+      await withUndoStoreLock(storageDir, () => {
+        undoFileCache.delete(join(storageDir, 'rewind-undo.json'));
+        const latestRecords = loadUndoRecords();
+        const latestIdx = latestRecords.findIndex((r) => r && r.undoId === undoId);
+        if (latestIdx >= 0) {
+          if (remainingEntries.length > 0) {
+            latestRecords[latestIdx] = { ...latestRecords[latestIdx], consumed: false, files: remainingEntries };
+          } else {
+            latestRecords[latestIdx] = { ...latestRecords[latestIdx], consumed: true };
+          }
+          writeUndoRecords(storageDir, latestRecords);
         }
-        writeUndoRecords(storageDir, latestRecords);
-      }
-    });
+      }, { waitMs: 2000 });
+    } catch {
+      // Lock busy after files were already restored: never write unlocked or fail a completed undo;
+      // post-state divergence checks protect against duplicate replay.
+    }
     rewindInfoCache.clear();
 
     return {
