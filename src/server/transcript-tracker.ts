@@ -1495,7 +1495,7 @@ async function buildFileCardFromOps(
   absPath: string,
   ops: TranscriptOp[],
   rootCanon: string,
-  { previewLines = 60, includePreview = true }: { previewLines?: number; includePreview?: boolean } = {},
+  { previewLines = 60, includePreview = true, isFull = false }: { previewLines?: number; includePreview?: boolean; isFull?: boolean } = {},
 ): Promise<DiffFileCard> {
   const relPath = rootCanon && isInsideRoot(rootCanon, absPath)
     ? relative(rootCanon, absPath).replace(/\\/g, '/')
@@ -1638,6 +1638,13 @@ async function buildFileCardFromOps(
     }
   }
 
+  const hasSourceTruncated = ops.some(
+    (op) => ('targetTruncated' in op && (op.targetTruncated || op.replacementTruncated))
+      || ('contentTruncated' in op && op.contentTruncated),
+  );
+  const hasEmptyOverwrite = hunks.length === 0
+    && ops.some((op) => (op.tool === 'write_file' || op.tool === 'apply_edits_create') && op.overwrite);
+
   let previewDiff: FileDiffPayload | null = null;
   if (includePreview && hunks.length > 0) {
     let totalDiffLines = 0;
@@ -1664,7 +1671,19 @@ async function buildFileCardFromOps(
       totalLines: totalDiffLines,
       shownLines,
       truncated: omittedLines > 0,
+      ...(isFull && omittedLines > 0 ? { reachedLimit: true } : {}),
+      ...(hasSourceTruncated ? { sourceTruncated: true } : {}),
       omittedLines,
+    };
+  } else if (includePreview && hasEmptyOverwrite) {
+    previewDiff = {
+      ok: true,
+      hunks: [],
+      totalLines: 0,
+      shownLines: 0,
+      truncated: false,
+      omittedLines: 0,
+      reason: '整文件覆写为空（未展示原有删除行，可点击 Diff 查看对比）',
     };
   }
 
@@ -1835,6 +1854,7 @@ export async function getTurnSingleFileDiff(
   const card = await buildFileCardFromOps(matchedAbs, matchingOps, rootCanon, {
     previewLines: full ? 4000 : 200,
     includePreview: true,
+    isFull: full,
   });
   return {
     ok: true,
@@ -1922,6 +1942,7 @@ export async function getSessionSingleFileDiff(
   const card = await buildFileCardFromOps(matchedAbs, matchingOps, rootCanon, {
     previewLines: full ? 4000 : 200,
     includePreview: true,
+    isFull: full,
   });
   return {
     ok: true,

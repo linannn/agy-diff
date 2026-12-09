@@ -18,7 +18,7 @@
 
 ## 核心特性
 
-- **三层变更视图**：一键切换 **本轮改动**（按对话轮次精准回放 Agent 刚改的代码）、**本次对话**（当前会话改过的所有文件，已提交改动也会完整保留）与 **Git 变更**（工作区与暂存区完整 Diff）。
+- **三层变更视图**：一键切换 **本轮改动**（按对话轮次精准回放 Agent 刚改的代码）、**本次对话**（当前会话改过的所有文件：未提交时展示工作区 Diff，已提交文件自动回退展示会话编辑记录）与 **Git 变更**（工作区与暂存区完整 Diff）。
 - **Shiki 双主题语法高亮（VS Code TextMate 引擎）**：内置 `github-light-default` / `github-dark-default` 双主题与 **19 种语言**，自动随 Antigravity 明暗主题切换；新旧变更行分通道高亮，防止未闭合注释/模板字符串跨行串色。
 - **Tree-sitter WASM 内联函数头与分段折叠**：
   - 覆盖 TS/TSX/JS（含 React `memo`/`forwardRef`、类箭头属性、生成器函数）、Python（含 `@decorator`）、Java / Kotlin、Go（含泛型 receiver）、Rust；函数名直接内联在 Diff Hunk 顶部与跨函数分割条中。

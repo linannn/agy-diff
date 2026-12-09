@@ -1444,6 +1444,9 @@ html, body {
   border-radius: 8px;
   font-size: 12px;
 }
+.empty-actions {
+  margin-top: 10px;
+}
 
 /* v2.0 Rewind Time-Machine & Toast Actions */
 .summary-right {

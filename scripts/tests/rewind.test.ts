@@ -2,8 +2,16 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { canonicalizePath } from '../../src/server/path-safety.ts';
 import { loadAgentEditsState } from '../../src/server/prefs-store.ts';
-import { getRewindInfo, loadRewindIndex, rewindChanges, undoRewind } from '../../src/server/rewind-engine.ts';
+import {
+  findEarliestCheckpointForTurn,
+  getRewindInfo,
+  invalidateRewindCaches,
+  loadRewindIndex,
+  rewindChanges,
+  undoRewind,
+} from '../../src/server/rewind-engine.ts';
 import type { TestContext } from './harness.ts';
 
 export async function run(ctx: TestContext): Promise<void> {
@@ -266,5 +274,145 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal((await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'sub/.GIT/config' })).ok, false);
   assert.equal((await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: '../escape.txt' })).ok, false);
   assert.equal((await rewindChanges({ workspace: rwRepo, scope: 'invalid_scope', relPath: 'service.ts' })).ok, false);
+
+  // D01: Git rewind + immediate Undo must restore BOTH working-tree content (C) and staged index content (B),
+  // and Undo must refuse if the index diverged after rewind.
+  const stagedIdxFile = join(rwRepo, 'staged-undo.txt');
+  writeFileSync(stagedIdxFile, 'A\n', 'utf-8');
+  execFileSync('git', ['add', 'staged-undo.txt'], { cwd: rwRepo });
+  execFileSync('git', ['commit', '-m', 'add staged-undo'], { cwd: rwRepo, stdio: 'ignore' });
+  writeFileSync(stagedIdxFile, 'B\n', 'utf-8');
+  execFileSync('git', ['add', 'staged-undo.txt'], { cwd: rwRepo });
+  writeFileSync(stagedIdxFile, 'C\n', 'utf-8');
+  const rwStaged = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'staged-undo.txt' });
+  assert.equal(rwStaged.ok, true, `Staged rewind failed: ${rwStaged.error}`);
+  assert.ok(rwStaged.undoId);
+  assert.equal(readFileSync(stagedIdxFile, 'utf-8'), 'A\n');
+  assert.equal(execFileSync('git', ['show', ':staged-undo.txt'], { cwd: rwRepo, encoding: 'utf-8' }), 'A\n');
+
+  const undoStaged = await undoRewind({ workspace: rwRepo, undoId: rwStaged.undoId });
+  assert.equal(undoStaged.ok, true, `Staged Undo failed: ${undoStaged.error}`);
+  assert.equal(readFileSync(stagedIdxFile, 'utf-8'), 'C\n', 'Undo must restore working-tree C');
+  assert.equal(execFileSync('git', ['show', ':staged-undo.txt'], { cwd: rwRepo, encoding: 'utf-8' }), 'B\n', 'Undo must restore staged index B');
+
+  // Index divergence guard: rewind again, then mutate staged index while keeping working-tree at A -> Undo must refuse
+  const rwStaged2 = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'staged-undo.txt' });
+  assert.equal(rwStaged2.ok, true);
+  assert.ok(rwStaged2.undoId);
+  writeFileSync(stagedIdxFile, 'D\n', 'utf-8');
+  execFileSync('git', ['add', 'staged-undo.txt'], { cwd: rwRepo });
+  writeFileSync(stagedIdxFile, 'A\n', 'utf-8');
+  const blockedIdxUndo = await undoRewind({ workspace: rwRepo, undoId: rwStaged2.undoId });
+  assert.equal(blockedIdxUndo.ok, false, 'Undo must abort when Git index changed after rewind');
+  assert.match(blockedIdxUndo.error || '', /暂存区/);
+  assert.equal(execFileSync('git', ['show', ':staged-undo.txt'], { cwd: rwRepo, encoding: 'utf-8' }), 'D\n');
+
+  // D04: Index lock contention during Git rewind must NOT report success or leave half-reverted disk state
+  const indexLockPath = join(rwRepo, '.git', 'index.lock');
+  writeFileSync(stagedIdxFile, 'C2\n', 'utf-8');
+  writeFileSync(indexLockPath, 'locked', 'utf-8');
+  try {
+    const lockedRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'staged-undo.txt' });
+    assert.equal(lockedRw.ok, false, 'Rewind must fail when Git index.lock blocks unstaging');
+    assert.equal(readFileSync(stagedIdxFile, 'utf-8'), 'C2\n', 'Working-tree file must be restored when unstage fails');
+    assert.equal(execFileSync('git', ['show', ':staged-undo.txt'], { cwd: rwRepo, encoding: 'utf-8' }), 'D\n');
+  } finally {
+    rmSync(indexLockPath, { force: true });
+  }
+
+  // D05: Git HEAD blob > 4 MB must be rejected upfront so rewind never produces an un-undoable 5 MB file
+  const bigHeadFile = join(rwRepo, 'big-head.bin');
+  writeFileSync(bigHeadFile, Buffer.alloc(4 * 1024 * 1024 + 128, 0x61));
+  execFileSync('git', ['add', 'big-head.bin'], { cwd: rwRepo });
+  execFileSync('git', ['commit', '-m', 'add 4mb+ file'], { cwd: rwRepo, stdio: 'ignore' });
+  rmSync(bigHeadFile);
+  const bigHeadRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'big-head.bin' });
+  assert.equal(bigHeadRw.ok, false, 'Git HEAD file exceeding 4 MB safety cap must be rejected');
+  assert.match(bigHeadRw.error || '', /4 MB/);
+  assert.equal(existsSync(bigHeadFile), false);
+
+  // D02: When first op in a turn has no checkpoint (e.g. >2 MiB skipped by hook) and a later op in the same turn DOES,
+  // findEarliestCheckpointForTurn & getRewindInfo MUST NOT treat the later mid-turn snapshot as an exact pre-turn snapshot.
+  const d02Conv = '55555555-6666-4777-8888-999999999999';
+  const d02File = join(rwRepo, 'd02-multi.txt');
+  writeFileSync(d02File, '', 'utf-8');
+  const d02Canon = canonicalizePath(d02File);
+  const d02Ts = Date.now();
+  const d02Matched = findEarliestCheckpointForTurn(
+    [
+      {
+        id: 'ckpt_later',
+        ts: d02Ts + 10,
+        conversationId: d02Conv,
+        toolCallId: 'd02-second',
+        absPath: d02Canon,
+        canonAbs: d02Canon,
+        existed: true,
+        blobHash: '0'.repeat(64),
+      },
+    ],
+    {
+      conversationId: d02Conv,
+      canonAbs: d02Canon,
+      firstCallId: 'd02-first',
+      callIds: new Set(['d02-first', 'd02-second']),
+      window: { hasTimestamps: true, startMs: d02Ts - 1000, endMs: d02Ts + 5000 },
+    },
+  );
+  assert.equal(d02Matched, null, 'Must never pick a later callId checkpoint when firstCallId is missing');
+
+  const d02LogsDir = join(tempAppData, 'brain', d02Conv, '.system_generated', 'logs');
+  mkdirSync(d02LogsDir, { recursive: true });
+  writeFileSync(d02File, 'ab', 'utf-8');
+  execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+    cwd: tempRoot,
+    input: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: d02Conv,
+      workspacePaths: [rwRepo],
+      toolCall: { id: 'd02-second', name: 'write_file', args: { Path: d02File } },
+    }),
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    encoding: 'utf-8',
+  });
+  writeFileSync(d02File, '', 'utf-8');
+  writeFileSync(
+    join(d02LogsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(d02Ts - 100).toISOString(), content: 'Two writes' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(d02Ts).toISOString(),
+        tool_calls: [
+          { id: 'd02-first', name: 'write_file', args: { Path: d02File, Content: 'ab', Overwrite: true } },
+          { id: 'd02-second', name: 'write_file', args: { Path: d02File, Content: '', Overwrite: true } },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'd02-first', content: `Wrote ${d02File}` }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'd02-second', content: `Wrote ${d02File}` }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateRewindCaches();
+  const d02Info = getRewindInfo(d02Conv, rwRepo);
+  assert.equal(d02Info.turnSnapshots[1]?.hasExactSnapshot, false, 'Turn with missing first-op snapshot must NOT claim hasExactSnapshot');
+  assert.equal(d02Info.turnSnapshots[1]?.snapshotFiles, 0);
+
+  // Unborn HEAD (no commits yet): rewinding a staged new file must fall back to `git rm --cached`, and Undo must restore it
+  const unbornRepo = join(tempRoot, 'unborn-rewind-repo');
+  initGitRepo(unbornRepo);
+  const unbornFile = join(unbornRepo, 'first.ts');
+  writeFileSync(unbornFile, 'export const first = 1;\n', 'utf-8');
+  execFileSync('git', ['add', 'first.ts'], { cwd: unbornRepo });
+  const unbornRw = await rewindChanges({ workspace: unbornRepo, scope: 'git', relPath: 'first.ts' });
+  assert.equal(unbornRw.ok, true, `Unborn HEAD staged file rewind failed: ${unbornRw.error}`);
+  assert.equal(existsSync(unbornFile), false);
+  assert.equal(execFileSync('git', ['status', '--porcelain', '--', 'first.ts'], { cwd: unbornRepo, encoding: 'utf-8' }).trim(), '');
+  assert.ok(unbornRw.undoId);
+  const unbornUndo = await undoRewind({ workspace: unbornRepo, undoId: unbornRw.undoId });
+  assert.equal(unbornUndo.ok, true, `Unborn HEAD undo failed: ${unbornUndo.error}`);
+  assert.equal(readFileSync(unbornFile, 'utf-8'), 'export const first = 1;\n');
+  assert.equal(execFileSync('git', ['show', ':first.ts'], { cwd: unbornRepo, encoding: 'utf-8' }), 'export const first = 1;\n');
+
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }

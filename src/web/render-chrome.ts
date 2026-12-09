@@ -141,7 +141,7 @@ export function renderSettingsPanel(): string {
     <div class="settings-head">
       <div class="settings-head-left">
         <span class="settings-title">${esc(t('settingsHeading'))}</span>
-        <span class="version-tag">v${esc(typeof __AGY_DIFF_VERSION__ === 'string' && __AGY_DIFF_VERSION__ ? __AGY_DIFF_VERSION__ : '2.2.1')}</span>
+        <span class="version-tag">v${esc(typeof __AGY_DIFF_VERSION__ === 'string' && __AGY_DIFF_VERSION__ ? __AGY_DIFF_VERSION__ : '2.2.2')}</span>
       </div>
       <button class="btn btn-ghost" id="btn-close-settings" title="${esc(t('settingsCloseTitle'))}">✕</button>
     </div>

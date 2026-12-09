@@ -37,6 +37,12 @@ const MAX_UNDO_RECORDS = 20;
 const BLOB_GC_GRACE_MS = 120 * 1000;
 const ALLOWED_SCOPES = new Set(['turn', 'git', 'session']);
 
+export interface GitIndexState {
+  existed: boolean;
+  mode?: string;
+  oid?: string;
+}
+
 export interface RewindCheckpointEntry {
   id: string;
   ts?: number;
@@ -58,6 +64,10 @@ export interface UndoBackupFileEntry {
   mode: number;
   postExisted?: boolean;
   postHash?: string | null;
+  gitRoot?: string;
+  gitRel?: string;
+  preIndex?: GitIndexState;
+  postIndex?: GitIndexState;
 }
 
 export interface UndoRecord {
@@ -461,9 +471,11 @@ export interface FindCheckpointOptions {
 
 export function findEarliestCheckpointForTurn(
   entries: RewindCheckpointEntry[],
-  { conversationId, canonAbs, firstCallId = '', callIds = null, window }: FindCheckpointOptions,
+  { conversationId, canonAbs, firstCallId = '', window }: FindCheckpointOptions,
 ): RewindCheckpointEntry | null {
-  // Priority 1: Exact first-op toolCallId match, then earliest among this turn's callIds
+  // Priority 1: Exact first-op toolCallId match.
+  // When `firstCallId` is known, never fall back to a later callId in the same turn,
+  // because a later checkpoint only reflects an intermediate post-edit state.
   if (firstCallId) {
     const exactFirst = entries.find(
       (e) => (!conversationId || e.conversationId === conversationId)
@@ -472,26 +484,15 @@ export function findEarliestCheckpointForTurn(
     );
     if (exactFirst) return exactFirst;
   }
-  if (callIds && callIds.size > 0) {
-    const byId: RewindCheckpointEntry[] = [];
-    for (const e of entries) {
-      if (conversationId && e.conversationId !== conversationId) continue;
-      if (e.toolCallId && callIds.has(e.toolCallId) && e.canonAbs === canonAbs) {
-        byId.push(e);
-      }
-    }
-    if (byId.length > 0) {
-      byId.sort((a, b) => (a.ts || 0) - (b.ts || 0));
-      return byId[0];
-    }
-  }
 
-  // Priority 2: Non-overlapping timestamp window (requires valid timestamps + strict conversationId match)
+  // Priority 2: Non-overlapping timestamp window (for legacy entries without toolCallId;
+  // never accept an entry whose toolCallId proves it belongs to a later call)
   if (!window || !window.hasTimestamps) return null;
 
   let earliest: RewindCheckpointEntry | null = null;
   for (const e of entries) {
     if (conversationId && e.conversationId !== conversationId) continue;
+    if (firstCallId && e.toolCallId && e.toolCallId !== firstCallId) continue;
     const ts = Number(e.ts) || 0;
     if (ts < window.startMs) continue;
     if (Number.isFinite(window.endMs) && ts >= window.endMs) continue;
@@ -836,36 +837,136 @@ async function readGitHeadFileStrict(rootCanon: string, relPath: string): Promis
     const { stdout } = await execFileAsync(
       'git',
       ['--literal-pathspecs', 'cat-file', 'blob', blobOid],
-      { cwd: rootCanon, encoding: 'buffer', maxBuffer: 6 * 1024 * 1024, timeout: 5000 },
+      { cwd: rootCanon, encoding: 'buffer', maxBuffer: MAX_BACKUP_BYTES + 1, timeout: 5000 },
     );
+    if (stdout.length > MAX_BACKUP_BYTES) {
+      return { status: 'error', error: 'Git HEAD 版本超过 4 MB 安全上限，拒绝自动覆盖' };
+    }
     return { status: 'found', buffer: stdout, mode: fileMode };
   } catch (err: unknown) {
     const e = err as { code?: string | number; message?: string };
-    if (e?.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER') {
-      return { status: 'error', error: 'Git HEAD 版本超过 6 MB 安全上限，拒绝自动覆盖' };
+    const msg = String(e?.message || '');
+    if (e?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || e?.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(msg)) {
+      return { status: 'error', error: 'Git HEAD 版本超过 4 MB 安全上限，拒绝自动覆盖' };
     }
-    return { status: 'error', error: `读取 Git HEAD 内容失败: ${e?.message || '未知错误'}` };
+    return { status: 'error', error: `读取 Git HEAD 内容失败: ${msg || '未知错误'}` };
   }
 }
 
-async function unstageGitPath(rootCanon: string, relPath: string): Promise<void> {
+type ReadGitIndexResult =
+  | { ok: true; state: GitIndexState | null }
+  | { ok: false; error: string };
+
+async function readGitIndexEntry(rootCanon: string, relPath: string): Promise<ReadGitIndexResult> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['--no-optional-locks', '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', relPath],
+      { cwd: rootCanon, encoding: 'utf-8', maxBuffer: 256 * 1024, timeout: 3000 },
+    );
+    const records = stdout.split('\0').filter(Boolean);
+    const matched: Array<{ mode: string; oid: string; stage: string }> = [];
+    for (const rec of records) {
+      const m = /^(\d{6}) ([0-9a-f]{40,64}) (\d+)\t([\s\S]*)$/.exec(rec);
+      if (m && m[4] === relPath) {
+        matched.push({ mode: m[1], oid: m[2], stage: m[3] });
+      }
+    }
+    if (matched.length === 0) {
+      return { ok: true, state: { existed: false } };
+    }
+    if (matched.length > 1 || matched[0].stage !== '0') {
+      // Unmerged conflict stages: skip exact index snapshot instead of guessing merge stages
+      return { ok: true, state: null };
+    }
+    return { ok: true, state: { existed: true, mode: matched[0].mode, oid: matched[0].oid } };
+  } catch (err: unknown) {
+    const e = err as { stderr?: string; message?: string };
+    return { ok: false, error: `读取 Git 暂存区状态失败: ${String(e?.stderr || e?.message || '未知错误').trim().slice(0, 140)}` };
+  }
+}
+
+function gitIndexStateEquals(a: GitIndexState, b: GitIndexState): boolean {
+  if (a.existed !== b.existed) return false;
+  if (!a.existed) return true;
+  return a.mode === b.mode && a.oid === b.oid;
+}
+
+async function restoreGitIndexEntry(
+  rootCanon: string,
+  relPath: string,
+  target: GitIndexState,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    if (!target.existed) {
+      await execFileAsync(
+        'git',
+        ['--literal-pathspecs', 'rm', '--cached', '--ignore-unmatch', '-q', '--', relPath],
+        { cwd: rootCanon, timeout: 3000 },
+      );
+      return { ok: true };
+    }
+    if (!target.mode || !target.oid) {
+      return { ok: false, error: '暂存区快照缺少模式或对象哈希' };
+    }
+    await execFileAsync(
+      'git',
+      ['--literal-pathspecs', 'update-index', '--add', '--cacheinfo', target.mode, target.oid, relPath],
+      { cwd: rootCanon, timeout: 3000 },
+    );
+    return { ok: true };
+  } catch (err: unknown) {
+    const e = err as { stderr?: string; message?: string };
+    return { ok: false, error: `恢复 Git 暂存区失败: ${String(e?.stderr || e?.message || '未知错误').trim().slice(0, 140)}` };
+  }
+}
+
+function restoreBackupToDisk(backup: UndoBackupFileEntry): void {
+  if (!backup.existed) {
+    if (existsSync(backup.absPath)) {
+      rmSync(backup.absPath, { force: true });
+    }
+    return;
+  }
+  const buf = readBlobVerified(backup.blobHash);
+  if (!buf) {
+    throw new Error(`备份数据块缺失或损坏 (${backup.relPath})`);
+  }
+  atomicWriteBuffer(backup.absPath, buf, backup.mode || 0o644);
+}
+
+async function unstageGitPath(rootCanon: string, relPath: string): Promise<{ ok: boolean; error?: string }> {
   try {
     await execFileAsync(
       'git',
       ['--literal-pathspecs', 'reset', '-q', 'HEAD', '--', relPath],
       { cwd: rootCanon, timeout: 3000 },
     );
-  } catch {
-    // Fallback for unborn HEAD (staged new file with no commits yet)
+    return { ok: true };
+  } catch (err: unknown) {
+    const e = err as { stderr?: string; message?: string };
+    const stderr = String(e?.stderr || e?.message || '').trim();
+    // Check unborn HEAD in a locale-independent way before falling back to `git rm --cached`
+    let headExists = true;
     try {
-      await execFileAsync(
-        'git',
-        ['--literal-pathspecs', 'rm', '--cached', '-q', '--', relPath],
-        { cwd: rootCanon, timeout: 3000 },
-      );
+      await execFileAsync('git', ['rev-parse', '--verify', '-q', 'HEAD'], { cwd: rootCanon, timeout: 2000 });
     } catch {
-      // ignore
+      headExists = false;
     }
+    if (!headExists) {
+      try {
+        await execFileAsync(
+          'git',
+          ['--literal-pathspecs', 'rm', '--cached', '--ignore-unmatch', '-q', '--', relPath],
+          { cwd: rootCanon, timeout: 3000 },
+        );
+        return { ok: true };
+      } catch (rmErr: unknown) {
+        const rmE = rmErr as { stderr?: string; message?: string };
+        return { ok: false, error: `取消暂存失败: ${String(rmE?.stderr || rmE?.message || '未知错误').trim().slice(0, 140)}` };
+      }
+    }
+    return { ok: false, error: `取消暂存失败: ${(stderr || '未知错误').slice(0, 140)}` };
   }
 }
 
@@ -1168,33 +1269,115 @@ export async function rewindChanges({
       return { ok: false, error: backupRes.error };
     }
 
+    // 1b. Capture pre-rewind Git index state for any path whose index will be reset
+    const preIndexByAbs = new Map<string, { gitRoot: string; gitRel: string; state: GitIndexState }>();
+    for (const plan of plans) {
+      if (!plan.unstageAfter) continue;
+      const gRoot = plan.gitRoot || rootCanon;
+      const gRel = plan.gitRel || plan.relPath;
+      const idxRes = await readGitIndexEntry(gRoot, gRel);
+      if (!idxRes.ok) {
+        return { ok: false, error: idxRes.error };
+      }
+      if (idxRes.state) {
+        preIndexByAbs.set(plan.absPath, { gitRoot: gRoot, gitRel: gRel, state: idxRes.state });
+      }
+    }
+
     // 2. Apply planned mutations safely and record post-rewind content hashes (prevents Undo overwriting later edits!)
     const restoredFiles: RewindFileAction[] = [];
     const deletedFiles: RewindFileAction[] = [];
+    const backupByAbs = new Map(backupRes.backups.map((b) => [b.absPath, b]));
     const backupModeByAbs = new Map(backupRes.backups.map((b) => [b.absPath, b.mode || 0o644]));
-    const postStateByAbs = new Map<string, { postExisted: boolean; postHash: string | null }>();
+    const postStateByAbs = new Map<
+      string,
+      {
+        postExisted: boolean;
+        postHash: string | null;
+        gitRoot?: string;
+        gitRel?: string;
+        preIndex?: GitIndexState;
+        postIndex?: GitIndexState;
+      }
+    >();
 
     for (const plan of plans) {
       try {
         if (plan.action === 'write') {
           atomicWriteBuffer(plan.absPath, plan.buffer, plan.mode ?? backupModeByAbs.get(plan.absPath) ?? 0o644);
+          let indexMeta: { gitRoot: string; gitRel: string; preIndex: GitIndexState; postIndex: GitIndexState } | null = null;
           if (plan.unstageAfter) {
-            await unstageGitPath(plan.gitRoot || rootCanon, plan.gitRel || plan.relPath);
+            const gRoot = plan.gitRoot || rootCanon;
+            const gRel = plan.gitRel || plan.relPath;
+            const unstageRes = await unstageGitPath(gRoot, gRel);
+            if (!unstageRes.ok) {
+              const origBackup = backupByAbs.get(plan.absPath);
+              if (origBackup) {
+                try {
+                  restoreBackupToDisk(origBackup);
+                  skipped.push({ path: plan.relPath, reason: unstageRes.error || '取消暂存失败' });
+                  continue;
+                } catch (rbErr) {
+                  // Disk could not be reverted after unstage failed: keep Undo tracking for the mutated disk file
+                  const rbMsg = rbErr instanceof Error ? rbErr.message : '恢复失败';
+                  skipped.push({ path: plan.relPath, reason: `${unstageRes.error || '取消暂存失败'}（工作文件回退失败: ${rbMsg}）` });
+                }
+              } else {
+                skipped.push({ path: plan.relPath, reason: unstageRes.error || '取消暂存失败' });
+                continue;
+              }
+            } else {
+              const pre = preIndexByAbs.get(plan.absPath);
+              if (pre) {
+                const postIdxRes = await readGitIndexEntry(gRoot, gRel);
+                if (postIdxRes.ok && postIdxRes.state && !gitIndexStateEquals(pre.state, postIdxRes.state)) {
+                  indexMeta = { gitRoot: pre.gitRoot, gitRel: pre.gitRel, preIndex: pre.state, postIndex: postIdxRes.state };
+                }
+              }
+            }
           }
           restoredFiles.push({ path: plan.relPath, source: plan.source });
           postStateByAbs.set(plan.absPath, {
             postExisted: true,
             postHash: createHash('sha256').update(plan.buffer).digest('hex'),
+            ...(indexMeta || {}),
           });
         } else if (plan.action === 'delete') {
+          let indexMeta: { gitRoot: string; gitRel: string; preIndex: GitIndexState; postIndex: GitIndexState } | null = null;
+          let unstagedPre: { gitRoot: string; gitRel: string; state: GitIndexState } | null = null;
           if (plan.unstageAfter) {
-            await unstageGitPath(plan.gitRoot || rootCanon, plan.gitRel || plan.relPath);
+            const gRoot = plan.gitRoot || rootCanon;
+            const gRel = plan.gitRel || plan.relPath;
+            const unstageRes = await unstageGitPath(gRoot, gRel);
+            if (!unstageRes.ok) {
+              skipped.push({ path: plan.relPath, reason: unstageRes.error || '取消暂存失败' });
+              continue;
+            }
+            const pre = preIndexByAbs.get(plan.absPath);
+            if (pre) {
+              unstagedPre = pre;
+              const postIdxRes = await readGitIndexEntry(gRoot, gRel);
+              if (postIdxRes.ok && postIdxRes.state && !gitIndexStateEquals(pre.state, postIdxRes.state)) {
+                indexMeta = { gitRoot: pre.gitRoot, gitRel: pre.gitRel, preIndex: pre.state, postIndex: postIdxRes.state };
+              }
+            }
           }
-          if (existsSync(plan.absPath)) {
-            rmSync(plan.absPath, { force: true });
+          try {
+            if (existsSync(plan.absPath)) {
+              rmSync(plan.absPath, { force: true });
+            }
+          } catch (rmErr) {
+            if (unstagedPre) {
+              await restoreGitIndexEntry(unstagedPre.gitRoot, unstagedPre.gitRel, unstagedPre.state);
+            }
+            throw rmErr;
           }
           deletedFiles.push({ path: plan.relPath, source: plan.source });
-          postStateByAbs.set(plan.absPath, { postExisted: false, postHash: null });
+          postStateByAbs.set(plan.absPath, {
+            postExisted: false,
+            postHash: null,
+            ...(indexMeta || {}),
+          });
         }
       } catch (err) {
         skipped.push({ path: plan.relPath, reason: err instanceof Error ? err.message : '写入失败' });
@@ -1210,19 +1393,47 @@ export async function rewindChanges({
       };
     }
 
-    // Persist Undo record ONLY for files that were actually mutated, with post-rewind hashes!
+    // Persist Undo record ONLY for files that were actually mutated, with post-rewind hashes & index states.
+    // If Undo persistence fails (e.g. ENOSPC), best-effort restore freshly mutated files so the user isn't stranded.
     const undoId = `undo_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-    await saveUndoRecord({
-      undoId,
-      ts: Date.now(),
-      conversationId: conversationId || '',
-      workspace: rootCanon,
-      label,
-      consumed: false,
-      files: backupRes.backups
-        .filter((b) => postStateByAbs.has(b.absPath))
-        .map((b) => ({ ...b, ...postStateByAbs.get(b.absPath) })),
-    });
+    try {
+      await saveUndoRecord({
+        undoId,
+        ts: Date.now(),
+        conversationId: conversationId || '',
+        workspace: rootCanon,
+        label,
+        consumed: false,
+        files: backupRes.backups
+          .filter((b) => postStateByAbs.has(b.absPath))
+          .map((b) => ({ ...b, ...postStateByAbs.get(b.absPath) })),
+      });
+    } catch (err) {
+      const rollbackErrors: string[] = [];
+      for (const [absPath, post] of postStateByAbs.entries()) {
+        const b = backupByAbs.get(absPath);
+        if (b) {
+          try {
+            restoreBackupToDisk(b);
+          } catch (rbErr) {
+            rollbackErrors.push(`${b.relPath}: ${rbErr instanceof Error ? rbErr.message : '恢复失败'}`);
+          }
+        }
+        if (post.gitRoot && post.gitRel && post.preIndex) {
+          const idxRb = await restoreGitIndexEntry(post.gitRoot, post.gitRel, post.preIndex);
+          if (!idxRb.ok) {
+            rollbackErrors.push(`${post.gitRel}: ${idxRb.error || '索引恢复失败'}`);
+          }
+        }
+      }
+      const reason = err instanceof Error ? err.message : '保存撤销记录失败';
+      return {
+        ok: false,
+        error: rollbackErrors.length
+          ? `保存撤销记录失败（${reason}），且部分现场恢复失败: ${rollbackErrors[0]}`
+          : `保存撤销记录失败（${reason}），已自动恢复工作区文件`,
+      };
+    }
     rewindInfoCache.clear();
 
     const sources = [...new Set([...restoredFiles, ...deletedFiles].map((f) => f.source))];
@@ -1320,6 +1531,18 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
           }
         }
       }
+      if (f.gitRoot && f.gitRel && f.preIndex && f.postIndex) {
+        const curIdx = await readGitIndexEntry(f.gitRoot, f.gitRel);
+        if (!curIdx.ok) {
+          return { ok: false, error: `撤销中止：${curIdx.error}` };
+        }
+        if (!curIdx.state || !gitIndexStateEquals(curIdx.state, f.postIndex)) {
+          return {
+            ok: false,
+            error: `撤销已中止：${checked.relPath} 的 Git 暂存区在回滚后发生变动，为防覆盖新暂存内容已取消撤销`,
+          };
+        }
+      }
       if (!f.existed) {
         verifiedOps.push({ absPath: checked.absPath, relPath: checked.relPath, existed: false, origEntry: f });
       } else {
@@ -1337,17 +1560,33 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
     const failedFiles: RewindSkippedFile[] = [];
     const remainingEntries: UndoBackupFileEntry[] = [];
     for (const op of verifiedOps) {
+      let indexRestored = false;
       try {
+        if (op.origEntry.gitRoot && op.origEntry.gitRel && op.origEntry.preIndex) {
+          const idxRes = await restoreGitIndexEntry(op.origEntry.gitRoot, op.origEntry.gitRel, op.origEntry.preIndex);
+          if (!idxRes.ok) {
+            throw new Error(idxRes.error || '恢复 Git 暂存区失败');
+          }
+          indexRestored = true;
+        }
+        let didDelete = false;
+        let didRestore = false;
         if (!op.existed) {
           if (existsSync(op.absPath)) {
             rmSync(op.absPath, { force: true });
-            deletedFiles.push(op.relPath);
+            didDelete = true;
           }
         } else {
           atomicWriteBuffer(op.absPath, op.buf, op.mode);
-          restoredFiles.push(op.relPath);
+          didRestore = true;
         }
+        if (didDelete) deletedFiles.push(op.relPath);
+        else if (didRestore) restoredFiles.push(op.relPath);
+        else if (op.origEntry.preIndex) restoredFiles.push(op.relPath);
       } catch (err) {
+        if (indexRestored && op.origEntry.gitRoot && op.origEntry.gitRel && op.origEntry.postIndex) {
+          await restoreGitIndexEntry(op.origEntry.gitRoot, op.origEntry.gitRel, op.origEntry.postIndex);
+        }
         failedFiles.push({ path: op.relPath, reason: err instanceof Error ? err.message : '写入失败' });
         remainingEntries.push(op.origEntry);
       }

@@ -110,6 +110,8 @@ export interface FileDiffPayload {
   error?: string;
   hunks?: DiffHunk[];
   truncated?: boolean;
+  reachedLimit?: boolean;
+  sourceTruncated?: boolean;
   omittedLines?: number;
   totalLines?: number;
   shownLines?: number;
@@ -272,6 +274,7 @@ export interface StorageCleanupResult {
   beforeBytes?: number;
   removedFiles?: number;
   prunedSessions?: number;
+  skippedLocked?: boolean;
   stats?: StorageStats;
   error?: string;
 }

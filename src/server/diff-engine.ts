@@ -67,7 +67,13 @@ function isUnbornHeadError(res: GitRunResult | null): boolean {
 }
 
 function isMaxBufferError(res: GitRunResult | null): boolean {
-  return Boolean(res && (res.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(res.stderr || '')));
+  return Boolean(
+    res && (
+      res.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+      || res.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER'
+      || /maxBuffer/i.test(res.stderr || '')
+    ),
+  );
 }
 
 const GIT_ESC_MAP: Record<string, number> = { n: 10, r: 13, t: 9, '\\': 92, '"': 34 };
@@ -511,6 +517,37 @@ export async function analyzeWorkspaceDiff(
         });
       }
     }
+  } else {
+    // Preserve tracked files whose working-tree edits cancel out staged changes (`MM` where HEAD == worktree != index)
+    const missingTracked: string[] = [];
+    for (const [relPath, code] of statusMap.entries()) {
+      if (code !== '??' && !parsedMap.has(relPath)) {
+        missingTracked.push(relPath);
+      }
+    }
+    if (missingTracked.length > 0) {
+      const cachedDiffRes = await runGit(repoRoot, ['diff', ...GIT_DIFF_FLAGS, '--cached', '--', ...missingTracked]);
+      if (cachedDiffRes.ok && cachedDiffRes.stdout.trim()) {
+        const cachedParsed = parseUnifiedDiff(cachedDiffRes.stdout);
+        for (const [k, info] of cachedParsed.entries()) {
+          if (!isPathCoveredByChildWorktree(k, childWorktreePrefixes) && !parsedMap.has(k)) {
+            parsedMap.set(k, info);
+          }
+        }
+      }
+      for (const relPath of missingTracked) {
+        if (!parsedMap.has(relPath)) {
+          parsedMap.set(relPath, {
+            path: relPath,
+            oldPath: renameMap.get(relPath) || '',
+            added: 0,
+            removed: 0,
+            hunks: [],
+            changedRanges: [],
+          });
+        }
+      }
+    }
   }
 
   const untrackedContentMap = new Map<string, { lineCount: number; content: string; lines: string[] }>();
@@ -868,9 +905,31 @@ export async function getSingleFileDiff(
     const parsed = parseUnifiedDiff(diffRes.stdout);
     const info = parsed.get(safeRel) || [...parsed.values()][0];
     hunks = info?.hunks || [];
-  } else if (existsSync(absPath)) {
+  } else {
     const trackedCheck = await runGit(repoRoot, ['ls-files', '--error-unmatch', '--', safeRel]);
-    if (!trackedCheck.ok) {
+    if (trackedCheck.ok) {
+      // Fallback to staged diff when working-tree matches HEAD (`MM` net-zero) or file is staged-then-deleted (`AD`)
+      const cachedRes = await runGit(repoRoot, [...diffArgs, '--cached', '--', ...pathspecs]);
+      if (!cachedRes.ok) {
+        if (isMaxBufferError(cachedRes)) {
+          return {
+            ok: true,
+            path: safeRel,
+            hunks: [],
+            totalLines: 0,
+            truncated: true,
+            omittedLines: 0,
+            reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+          };
+        }
+        return { ok: false, error: cachedRes.stderr.trim() || 'git diff --cached 执行失败' };
+      }
+      if (cachedRes.stdout.trim()) {
+        const parsed = parseUnifiedDiff(cachedRes.stdout);
+        const info = parsed.get(safeRel) || [...parsed.values()][0];
+        hunks = info?.hunks || [];
+      }
+    } else if (existsSync(absPath)) {
       try {
         const lst = lstatSync(absPath);
         if (lst.isSymbolicLink() || !lst.isFile()) {
@@ -951,6 +1010,7 @@ export async function getSingleFileDiff(
     totalLines,
     shownLines,
     truncated: omittedLines > 0,
+    ...(full && omittedLines > 0 ? { reachedLimit: true } : {}),
     omittedLines,
   };
 }

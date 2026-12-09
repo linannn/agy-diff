@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { handleFileDiffRequest, handleRewindRequest } from '../../src/server/api-handlers.ts';
@@ -14,6 +14,7 @@ import { discoverSessionTargets, isDirectMemberOfRoot } from '../../src/server/w
 import { loadAgentEditsState } from '../../src/server/prefs-store.ts';
 import { invalidateRewindCaches, rewindChanges, undoRewind } from '../../src/server/rewind-engine.ts';
 import { releaseExclusiveLock, tryAcquireExclusiveLock } from '../../src/server/runtime-utils.ts';
+import { runStorageCleanup } from '../../src/server/storage-manager.ts';
 import {
   buildSessionFallbackFiles,
   buildTurnView,
@@ -999,6 +1000,156 @@ export async function run(ctx: TestContext): Promise<void> {
   });
   assert.equal(litRevRes.ok, true, `Reverse-patch rewind with quoted/"null" literals failed: ${litRevRes.error}`);
   assert.equal(readFileSync(litRevFile, 'utf-8'), 'const x = "old";\nconst y = undefined;\n');
+
+  // 17r. D06: MM file where working-tree reverts staged change back to HEAD must still appear in Git diff & single-file diff
+  const mmRepo = join(tempRoot, 'mm-cancel-repo');
+  initGitRepo(mmRepo);
+  const mmFile = join(mmRepo, 'v.txt');
+  writeFileSync(mmFile, 'A\n', 'utf-8');
+  execFileSync('git', ['add', 'v.txt'], { cwd: mmRepo });
+  execFileSync('git', ['commit', '-m', 'init mm'], { cwd: mmRepo, stdio: 'ignore' });
+  writeFileSync(mmFile, 'B\n', 'utf-8');
+  execFileSync('git', ['add', 'v.txt'], { cwd: mmRepo });
+  writeFileSync(mmFile, 'A\n', 'utf-8');
+  const mmDiff = await analyzeWorkspaceDiff(mmRepo);
+  assert.equal(mmDiff.ok, true);
+  assert.ok((mmDiff.files || []).some((f) => f.path === 'v.txt'), 'MM net-zero working-tree diff must still list staged file');
+  const mmSingle = await getSingleFileDiff(mmRepo, 'v.txt');
+  assert.equal(mmSingle.ok, true);
+  assert.ok((mmSingle.hunks || []).length > 0, 'getSingleFileDiff must fall back to staged diff for MM net-zero file');
+
+  // Also verify AD (staged new file deleted from working tree) surfaces its staged diff cleanly
+  const adFile = join(mmRepo, 'staged-deleted.txt');
+  writeFileSync(adFile, 'staged only\n', 'utf-8');
+  execFileSync('git', ['add', 'staged-deleted.txt'], { cwd: mmRepo });
+  rmSync(adFile);
+  const adSingle = await getSingleFileDiff(mmRepo, 'staged-deleted.txt');
+  assert.equal(adSingle.ok, true);
+  assert.ok((adSingle.hunks || []).length > 0, 'getSingleFileDiff must return staged hunks for AD file');
+
+  // 17s. D12: Pure rename batch diff preserves old/new paths and produces non-empty rename patch
+  const renRepo = join(tempRoot, 'pure-rename-repo');
+  initGitRepo(renRepo);
+  writeFileSync(join(renRepo, 'old.txt'), 'same content\n', 'utf-8');
+  execFileSync('git', ['add', 'old.txt'], { cwd: renRepo });
+  execFileSync('git', ['commit', '-m', 'init rename'], { cwd: renRepo, stdio: 'ignore' });
+  execFileSync('git', ['mv', 'old.txt', 'new.txt'], { cwd: renRepo });
+  const renBatch = await resolveAllScopedFilesBeforeAfter({ workspace: renRepo, scope: 'git' });
+  assert.equal(renBatch.ok, true);
+  if (renBatch.ok) {
+    assert.equal(renBatch.files.length, 1);
+    assert.equal(renBatch.files[0].relPath, 'new.txt');
+    assert.equal(renBatch.files[0].beforeRelPath, 'old.txt');
+    const renBefore = join(tempRoot, 'ren-before');
+    const renAfter = join(tempRoot, 'ren-after');
+    mkdirSync(renBefore, { recursive: true });
+    mkdirSync(renAfter, { recursive: true });
+    writeFileSync(join(renBefore, renBatch.files[0].beforeRelPath || renBatch.files[0].relPath), renBatch.files[0].beforeBuf);
+    writeFileSync(join(renAfter, renBatch.files[0].relPath), renBatch.files[0].afterBuf);
+    const noIdx = await runGitNoIndexDiff(renBefore, renAfter, renRepo);
+    assert.equal(noIdx.ok, true);
+    if (noIdx.ok) {
+      const normalized = normalizeNoIndexPatchHeaders(noIdx.stdout, renBefore, renAfter);
+      assert.ok(normalized.includes('rename from old.txt'), `Expected rename from old.txt in patch:\n${normalized}`);
+      assert.ok(normalized.includes('rename to new.txt'), `Expected rename to new.txt in patch:\n${normalized}`);
+    }
+  }
+
+  // 17t. D13: Batch diff honors explicit includePaths even when hideNoise=true (e.g. searching pnpm-lock)
+  const filterBatchRepo = join(tempRoot, 'filter-batch-repo');
+  initGitRepo(filterBatchRepo);
+  writeFileSync(join(filterBatchRepo, 'app.ts'), 'export const a = 1;\n', 'utf-8');
+  writeFileSync(join(filterBatchRepo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf-8');
+  execFileSync('git', ['add', '.'], { cwd: filterBatchRepo });
+  execFileSync('git', ['commit', '-m', 'init filter batch'], { cwd: filterBatchRepo, stdio: 'ignore' });
+  writeFileSync(join(filterBatchRepo, 'app.ts'), 'export const a = 2;\n', 'utf-8');
+  writeFileSync(join(filterBatchRepo, 'pnpm-lock.yaml'), 'lockfileVersion: 9.1\n', 'utf-8');
+  const filteredBatch = await resolveAllScopedFilesBeforeAfter({
+    workspace: filterBatchRepo,
+    scope: 'git',
+    hideNoise: true,
+    includePaths: ['pnpm-lock.yaml'],
+  });
+  assert.equal(filteredBatch.ok, true);
+  if (filteredBatch.ok) {
+    assert.deepEqual(filteredBatch.files.map((f) => f.relPath), ['pnpm-lock.yaml']);
+  }
+
+  // 17u. D11: HEAD file > 10 MB shrunk on disk must return an explicit error instead of EMPTY baseline
+  const bigExternalRepo = join(tempRoot, 'big-head-external-repo');
+  initGitRepo(bigExternalRepo);
+  const bigExtFile = join(bigExternalRepo, 'huge.txt');
+  writeFileSync(bigExtFile, Buffer.alloc(10 * 1024 * 1024 + 64, 0x78));
+  execFileSync('git', ['add', 'huge.txt'], { cwd: bigExternalRepo });
+  execFileSync('git', ['commit', '-m', 'add huge head'], { cwd: bigExternalRepo, stdio: 'ignore' });
+  writeFileSync(bigExtFile, 'tiny\n', 'utf-8');
+  const bigExtRes = await resolveScopedFileBeforeAfter({ workspace: bigExternalRepo, relPath: 'huge.txt', scope: 'git' });
+  assert.equal(bigExtRes.ok, false, 'HEAD > 10 MB must fail explicitly instead of producing EMPTY baseline');
+  if (!bigExtRes.ok) {
+    assert.match(bigExtRes.error, /10 MB/);
+  }
+  rmSync(bigExternalRepo, { recursive: true, force: true });
+
+  // 17v. D16: >4,000 line file with full=true reports reachedLimit=true; D08 empty overwrite & D10 >128KB source truncation
+  const bigLinesFile = join(filterBatchRepo, 'long-4100.txt');
+  writeFileSync(bigLinesFile, Array.from({ length: 4100 }, (_, i) => `line-${i + 1}`).join('\n') + '\n', 'utf-8');
+  const fullBigDiff = await getSingleFileDiff(filterBatchRepo, 'long-4100.txt', { full: true });
+  assert.equal(fullBigDiff.ok, true);
+  assert.equal(fullBigDiff.shownLines, 4000);
+  assert.equal(fullBigDiff.omittedLines, 100);
+  assert.equal(fullBigDiff.truncated, true);
+  assert.equal(fullBigDiff.reachedLimit, true);
+
+  const txEdgeConv = 'eeeeeeee-1111-4222-8333-444444444444';
+  const txEdgeLogs = join(tempAppData, 'brain', txEdgeConv, '.system_generated', 'logs');
+  mkdirSync(txEdgeLogs, { recursive: true });
+  const emptyOvFile = join(filterBatchRepo, 'emptied.txt');
+  const longLineFile = join(filterBatchRepo, 'long-single.txt');
+  writeFileSync(emptyOvFile, '', 'utf-8');
+  writeFileSync(longLineFile, `${'x'.repeat(128 * 1024)}TAIL`, 'utf-8');
+  writeFileSync(
+    join(txEdgeLogs, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Empty overwrite and 128KB write' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { id: 'ov1', name: 'write_file', args: { Path: canonicalizePath(emptyOvFile), Content: '', Overwrite: true } },
+          { id: 'lg1', name: 'write_file', args: { Path: canonicalizePath(longLineFile), Content: `${'x'.repeat(128 * 1024)}TAIL`, Overwrite: false } },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'ov1', content: `Wrote ${canonicalizePath(emptyOvFile)}` }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'lg1', content: `Created ${canonicalizePath(longLineFile)}` }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateTranscriptCache(txEdgeConv);
+  const emptyOvDiff = await getTurnSingleFileDiff(txEdgeConv, filterBatchRepo, 'emptied.txt', 1, { full: true });
+  assert.ok(emptyOvDiff && emptyOvDiff.ok);
+  assert.match(emptyOvDiff.reason || '', /覆写为空/);
+  const longLineDiff = await getTurnSingleFileDiff(txEdgeConv, filterBatchRepo, 'long-single.txt', 1, { full: true });
+  assert.ok(longLineDiff && longLineDiff.ok);
+  assert.equal(longLineDiff.sourceTruncated, true, '128 KB truncated write_file must surface sourceTruncated=true');
+
+  // 17w. D15: Manual cleanup encountering an active directory lock must not falsely report clean ok=true
+  const busyCacheDir = join(tempDataDir, 'diff-cache');
+  mkdirSync(busyCacheDir, { recursive: true });
+  const busyCacheFile = join(busyCacheDir, 'pending-clean.txt');
+  writeFileSync(busyCacheFile, 'cache-payload', 'utf-8');
+  const gcLockFile = join(tempDataDir, '.rewind-gc.lock');
+  const heldLockFd = tryAcquireExclusiveLock(gcLockFile, 60_000);
+  assert.notEqual(heldLockFd, null, 'Test lock acquisition should succeed');
+  try {
+    const busyRes = await runStorageCleanup({ mode: 'manual' });
+    assert.equal(busyRes.ok, false, 'Manual cleanup must not report ok=true when all directories are locked');
+    assert.equal(busyRes.skippedLocked, true);
+    assert.equal(existsSync(busyCacheFile), true);
+  } finally {
+    if (heldLockFd !== null) releaseExclusiveLock(heldLockFd, gcLockFile);
+  }
+  const cleanAfterUnlock = await runStorageCleanup({ mode: 'manual' });
+  assert.equal(cleanAfterUnlock.ok, true);
+  assert.equal(existsSync(busyCacheFile), false);
 
   console.log('   ✓ Audit regressions (transcript errors/tools, binary/large, unwind, API routes, locks & web logic) passed');
 }

@@ -258,6 +258,7 @@ export async function runStorageCleanup({
 
   // Step 1: Acquire per-dir locks and clean local metadata, diff-cache, and stale temp files
   const dirState = new Map<string, DirCleanupState>();
+  let skippedLockedDirs = 0;
 
   for (const dir of dirs) {
     if (!existsSync(dir)) continue;
@@ -533,7 +534,7 @@ export async function runStorageCleanup({
         remainingDiffCacheBytes,
       });
     });
-    void locked;
+    if (!locked) skippedLockedDirs++;
   }
 
   // Step 2: Global byte-budget enforcement across all locked directories (auto mode) & blob sweep
@@ -656,7 +657,7 @@ export async function runStorageCleanup({
   } else {
     // Manual mode: sweep ALL non-temp blobs except any brand-new checkpoint/undo written concurrently (`ts >= now`)!
     for (const [dir, st] of dirState.entries()) {
-      await withDirLock(dir, { waitMs: 200 }, async () => {
+      const swept = await withDirLock(dir, { waitMs: 200 }, async () => {
         const concurrentKeep = new Set<string>();
         for (const e of parseIndexJsonl(join(dir, 'rewind-index.jsonl'))) {
           if (e?.blobHash) concurrentKeep.add(e.blobHash);
@@ -684,6 +685,7 @@ export async function runStorageCleanup({
           // ignore
         }
       });
+      if (!swept) skippedLockedDirs++;
     }
   }
 
@@ -692,15 +694,18 @@ export async function runStorageCleanup({
   }
   invalidateRewindCaches();
   const after = getStorageStats();
+  const manualAllBusy = isManual && skippedLockedDirs > 0 && dirState.size === 0;
 
   return {
-    ok: true,
+    ok: !manualAllBusy,
     mode,
     beforeBytes: before.totalBytes,
     afterBytes: after.totalBytes,
     freedBytes: Math.max(0, before.totalBytes - after.totalBytes),
     removedFiles,
     prunedSessions: deletedSessionIds.size,
+    ...(isManual && skippedLockedDirs > 0 ? { skippedLocked: true } : {}),
+    ...(manualAllBusy ? { error: '存储目录正被占用，请稍后重试' } : {}),
     stats: after,
   };
 }

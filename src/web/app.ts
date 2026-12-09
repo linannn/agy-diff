@@ -236,13 +236,18 @@ import {
       state.storageCleaning = false;
       if (res && res.ok) {
         if (res.stats) state.storageStats = res.stats;
-        const msg = res.freedBytes > 0
-          ? t('toastStorageCleaned', { freed: formatBytes(res.freedBytes) })
-          : t('toastStorageCleanEmpty', { after: formatBytes(res.afterBytes || 0) });
-        showToast({ ok: true, text: msg, cmd: '' }, { autoHideMs: 4000 });
+        if (res.skippedLocked) {
+          showToast({ ok: false, text: t('toastStorageCleanBusy'), cmd: '' }, { autoHideMs: 4500 });
+        } else {
+          const msg = res.freedBytes > 0
+            ? t('toastStorageCleaned', { freed: formatBytes(res.freedBytes) })
+            : t('toastStorageCleanEmpty', { after: formatBytes(res.afterBytes || 0) });
+          showToast({ ok: true, text: msg, cmd: '' }, { autoHideMs: 4000 });
+        }
         state.etag = '';
         await loadDiff({ force: true });
       } else {
+        if (res?.stats) state.storageStats = res.stats;
         showToast({ ok: false, text: t('toastStorageCleanErr', { err: res?.error || t('unknownErr') }), cmd: '' });
         renderChrome();
       }
@@ -304,6 +309,8 @@ import {
         error: res.ok ? '' : (res.error || t('loadFailed')),
         hunks: res.hunks || [],
         truncated: Boolean(res.truncated),
+        reachedLimit: Boolean(res.reachedLimit),
+        sourceTruncated: Boolean(res.sourceTruncated),
         omittedLines: res.omittedLines || 0,
         totalLines: res.totalLines || 0,
         reason: res.reason || '',
@@ -653,6 +660,8 @@ import {
     const turnNum = scopeInfo.scope === 'turn'
       ? (state.data?.turnView?.selectedTurn?.turnNumber || state.selectedTurn || null)
       : null;
+    const filterQuery = state.filterQuery.trim();
+    const visiblePaths = filterQuery ? [...runtime.renderCtx.fileByPath.keys()] : [];
     try {
       const res = await apiPost<OpenAllDiffResult>('/api/open-all-diff', {
         ide,
@@ -661,8 +670,10 @@ import {
         scope: scopeInfo.scope,
         ...(convId ? { conversationId: convId } : {}),
         ...(turnNum ? { turnNumber: turnNum } : {}),
+        ...(visiblePaths.length > 0 ? { includePaths: visiblePaths } : {}),
         hideNoise: shouldApplyHideNoise({
           scope: scopeInfo.scope,
+          filterQuery: state.filterQuery,
           hideNoise: state.hideNoise,
           codeFilesCount: state.data?.diff?.codeFilesCount || 0,
         }) && scopeInfo.hiddenNoiseCount > 0,

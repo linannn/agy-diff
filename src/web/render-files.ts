@@ -142,11 +142,17 @@ function renderExpandedDiff(scope: DiffScope, f: DiffFileCard, fileName: string,
     }).join('');
   }).join('');
 
-  const footerHtml = cached.truncated
+  const canExpandMore = Boolean(cached.truncated && !cached.reachedLimit);
+  const footerText = cached.reachedLimit
+    ? t('diffLimitReached', { omitted: cached.omittedLines, total: cached.totalLines })
+    : (cached.truncated
+        ? t('diffOmitted', { omitted: cached.omittedLines, total: cached.totalLines })
+        : (cached.sourceTruncated ? t('diffSourceTruncated') : ''));
+  const footerHtml = footerText
     ? `<div class="diff-footer">
-        <span>${esc(t('diffOmitted', { omitted: cached.omittedLines, total: cached.totalLines }))}</span>
+        <span>${esc(footerText)}</span>
         <div class="row">
-          <button class="btn" data-load-full="${esc(f.path)}" data-load-old="${esc(f.oldPath || '')}" ${cached.loadingFull ? 'disabled' : ''}>${esc(cached.loadingFull ? t('expanding') : t('expandRemaining'))}</button>
+          ${canExpandMore ? `<button class="btn" data-load-full="${esc(f.path)}" data-load-old="${esc(f.oldPath || '')}" ${cached.loadingFull ? 'disabled' : ''}>${esc(cached.loadingFull ? t('expanding') : t('expandRemaining'))}</button>` : ''}
           ${selectedIdeObj?.supportsNativeDiff ? `<button class="btn btn-primary" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}">${esc(t('fullDiffInIde', { ide: selectedIdeObj.shortName }))}</button>` : ''}
         </div>
       </div>`
@@ -328,11 +334,15 @@ export function renderFilesView(): void {
   if (!state.data) {
     filesHost.innerHTML = `<div class="empty">${esc(t('scanning'))}</div>`;
   } else if (files.length === 0) {
-    filesHost.innerHTML = `<div class="empty">${
+    const lastUndo = state.data?.rewindInfo?.lastUndo || null;
+    const emptyUndoHtml = lastUndo
+      ? `<div class="empty-actions"><button class="undo-pill" data-undo-rewind="${esc(lastUndo.undoId)}" title="${esc(t('undoPillTitle', { label: lastUndo.label }))}">${esc(t('undoPill'))}</button></div>`
+      : '';
+    filesHost.innerHTML = `<div class="empty"><div>${
       scopeInfo.allFiles.length > 0
         ? esc(t('noFilterMatch'))
         : esc(scopeInfo.emptyText)
-    }</div>`;
+    }</div>${emptyUndoHtml}</div>`;
   } else {
     filesHost.innerHTML = renderDiffView(scopeInfo, files, selectedIdeObj);
   }

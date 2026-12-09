@@ -22,7 +22,7 @@ When working with AI coding agents in **Antigravity**, reviewing what just chang
 
 **Agy Diff** embeds a lightweight, high-contrast diff & symbol panel right inside Antigravity's Auxiliary Pane:
 
-- **3 Change Scopes**: Instantly switch between **Current Turn (`本轮改动`)** (exact edits from the agent's latest or any past turn), **This Session (`本次对话`)** (all files edited in this conversation—including already-committed changes), and **Git Changes (`Git 变更`)** (full working-tree & staged diff).
+- **3 Change Scopes**: Instantly switch between **Current Turn (`本轮改动`)** (exact edits from the agent's latest or any past turn), **This Session (`本次对话`)** (all files edited in this conversation: live working-tree diff while uncommitted, falling back to session edit records after commit), and **Git Changes (`Git 变更`)** (full working-tree & staged diff).
 - **VS Code-Grade Dual-Theme Syntax Highlighting**: Powered by **Shiki** (TextMate engine, `github-light-default` & `github-dark-default`) across **19 languages**, auto-synced with Antigravity's light/dark theme. Old (`-`) and new (`+`) sides are highlighted independently so unclosed multi-line comments or template strings never bleed across diff lines.
 - **Inline Tree-sitter AST Method Headers & Section Folding**:
   - Extracts changed functions, methods, constructors, decorators, React `memo`/`forwardRef` components, class arrow fields, and Go generic receivers across **8 WASM grammars** and places them inline on each diff hunk header—plus automatic **inline method dividers** when a single hunk spans adjacent functions.

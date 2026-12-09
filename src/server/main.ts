@@ -321,6 +321,9 @@ app.api('/api/open-all-diff', async (data) => {
   const ide = String(data.ide || 'vscode').trim();
   const convId = String(data.conversationId || app.config?.conversationId || '').trim();
   const fallbackCwd = String(data.anchor || '').trim();
+  const includePaths = Array.isArray(data.includePaths)
+    ? data.includePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+    : undefined;
   const res = await openAllDiffInIde({
     ide,
     workspace,
@@ -329,6 +332,7 @@ app.api('/api/open-all-diff', async (data) => {
     turnNumber: data.turnNumber ? Number(data.turnNumber) : null,
     fallbackCwd,
     hideNoise: Boolean(data.hideNoise),
+    includePaths,
   });
   if (res.ok && workspace && ide && data.remember !== false) {
     rememberWorkspaceIde(canonicalizePath(workspace), ide);

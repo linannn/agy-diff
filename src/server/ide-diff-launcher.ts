@@ -219,6 +219,7 @@ export function runGitNoIndexDiff(beforeDir: string, afterDir: string, cwd: stri
         'core.quotepath=false',
         'diff',
         '--no-index',
+        '-M',
         '--no-color',
         '--no-ext-diff',
         '--no-textconv',
@@ -257,6 +258,16 @@ export function normalizeNoIndexPatchHeaders(rawDiff: string, beforeDir: string,
     }
     return out;
   };
+  const stripPlainPrefix = (line: string, prefix: string): string => {
+    let rest = line.slice(prefix.length);
+    for (const p of [beforeSlash, afterSlash, beforeNoLead, afterNoLead]) {
+      if (p && rest.startsWith(`${p}/`)) {
+        rest = rest.slice(p.length + 1);
+        break;
+      }
+    }
+    return `${prefix}${rest}`;
+  };
   return String(rawDiff || '')
     .split('\n')
     .map((line) => {
@@ -268,6 +279,12 @@ export function normalizeNoIndexPatchHeaders(rawDiff: string, beforeDir: string,
       }
       if (line.startsWith('+++ ')) {
         return stripPrefixes(line, 'b');
+      }
+      if (line.startsWith('rename from ')) {
+        return stripPlainPrefix(line, 'rename from ');
+      }
+      if (line.startsWith('rename to ')) {
+        return stripPlainPrefix(line, 'rename to ');
       }
       return line;
     })
@@ -282,6 +299,7 @@ export interface OpenAllDiffInIdeOptions {
   turnNumber?: number | null;
   fallbackCwd?: string;
   hideNoise?: boolean;
+  includePaths?: string[];
 }
 
 /**
@@ -297,6 +315,7 @@ export async function openAllDiffInIde({
   turnNumber = null,
   fallbackCwd = '',
   hideNoise = false,
+  includePaths,
 }: OpenAllDiffInIdeOptions): Promise<OpenAllDiffResult> {
   if (!workspace || typeof workspace !== 'string') {
     return { ok: false, error: '缺少 workspace 参数' };
@@ -309,6 +328,7 @@ export async function openAllDiffInIde({
     turnNumber,
     fallbackCwd,
     hideNoise,
+    includePaths,
   });
   if (!batch.ok) {
     return { ok: false, error: batch.error };
@@ -330,13 +350,13 @@ export async function openAllDiffInIde({
 
   for (const item of batch.files) {
     const safeRel = item.relPath.replace(/\\/g, '/');
-    if (!isStrictSubpath(safeRel)) continue;
-    if (item.beforeExisted) {
-      const dest = join(beforeDir, safeRel);
+    const safeBeforeRel = (item.beforeRelPath || item.relPath).replace(/\\/g, '/');
+    if (item.beforeExisted && isStrictSubpath(safeBeforeRel)) {
+      const dest = join(beforeDir, safeBeforeRel);
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
       writeFileSync(dest, item.beforeBuf, { mode: 0o600 });
     }
-    if (item.afterExisted) {
+    if (item.afterExisted && isStrictSubpath(safeRel)) {
       const dest = join(afterDir, safeRel);
       mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
       writeFileSync(dest, item.afterBuf, { mode: 0o600 });

@@ -217,8 +217,13 @@ function readLiveDiskBuffer(absPath: string): LiveDiskResult {
   }
 }
 
-async function readHeadCandidatesBuffer(gitRoot: string, relCandidates: string[] = []): Promise<{ existed: boolean; buf: Buffer }> {
-  if (!gitRoot) return { existed: false, buf: Buffer.alloc(0) };
+type HeadReadResult =
+  | { status: 'found'; buf: Buffer; matchedRel: string }
+  | { status: 'missing' }
+  | { status: 'error'; error: string };
+
+async function readHeadCandidatesBuffer(gitRoot: string, relCandidates: string[] = []): Promise<HeadReadResult> {
+  if (!gitRoot) return { status: 'missing' };
   for (const gitRel of relCandidates) {
     if (!gitRel) continue;
     try {
@@ -232,12 +237,24 @@ async function readHeadCandidatesBuffer(gitRoot: string, relCandidates: string[]
           timeout: 5000,
         },
       );
-      return { existed: true, buf: stdout };
-    } catch {
-      // try next candidate
+      return { status: 'found', buf: stdout, matchedRel: gitRel };
+    } catch (err: unknown) {
+      const e = err as { code?: string | number; killed?: boolean; stderr?: Buffer | string; message?: string };
+      const msg = String(e?.message || '');
+      if (e?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || e?.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(msg)) {
+        return { status: 'error', error: `Git HEAD 版本超过 10 MB 对比上限: ${gitRel}` };
+      }
+      if (e?.killed || e?.code === 'ETIMEDOUT') {
+        return { status: 'error', error: `读取 Git HEAD 内容超时: ${gitRel}` };
+      }
+      const stderr = Buffer.isBuffer(e?.stderr) ? e.stderr.toString('utf-8') : String(e?.stderr || e?.message || '');
+      if (/exists on disk, but not in|does not exist in|Not a valid object name|unknown revision|bad revision|ambiguous argument 'HEAD'|invalid object name/i.test(stderr)) {
+        continue;
+      }
+      return { status: 'error', error: `读取 Git HEAD 内容失败: ${stderr.trim().slice(0, 140) || '未知错误'}` };
     }
   }
-  return { existed: false, buf: Buffer.alloc(0) };
+  return { status: 'missing' };
 }
 
 function readCheckpointState(ckpt: RewindCheckpointEntry | null | undefined): { existed: boolean; buf: Buffer } | null {
@@ -262,6 +279,7 @@ export interface ResolvedFileSnapshot {
   ok: true;
   repoRoot: string;
   relPath: string;
+  beforeRelPath?: string;
   absPath: string;
   beforeExisted: boolean;
   beforeBuf: Buffer;
@@ -497,7 +515,7 @@ export async function resolveScopedFileBeforeAfter({
 
           // Try applying turn ops onto HEAD (gives full file context when turn edited HEAD directly)
           const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
-          if (headRes.existed && !headRes.buf.includes(0)) {
+          if (headRes.status === 'found' && !headRes.buf.includes(0)) {
             const fwdHead = applyForwardOpsToText(headRes.buf.toString('utf-8'), fileOps, true);
             if (fwdHead.ok) {
               return {
@@ -568,7 +586,10 @@ export async function resolveScopedFileBeforeAfter({
     }
 
     const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
-    const sameAsHead = headRes.existed && disk.existed && headRes.buf.equals(disk.buf);
+    if (headRes.status === 'error') {
+      return { ok: false, error: headRes.error };
+    }
+    const sameAsHead = headRes.status === 'found' && disk.existed && headRes.buf.equals(disk.buf);
     if (sameAsHead && !disk.buf.includes(0)) {
       // File was already committed during this session -> reconstruct session diff from transcript ops
       const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
@@ -604,22 +625,29 @@ export async function resolveScopedFileBeforeAfter({
 
   // 3. Git working-tree diff (default & fallback): HEAD vs live working-tree file
   const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
-  if (!disk.existed && !headRes.existed) {
+  if (headRes.status === 'error') {
+    return { ok: false, error: headRes.error };
+  }
+  const beforeExisted = headRes.status === 'found';
+  const beforeBuf = headRes.status === 'found' ? headRes.buf : Buffer.alloc(0);
+  const beforeRelPath = headRes.status === 'found' ? headRes.matchedRel : safeRel;
+  if (!disk.existed && !beforeExisted) {
     return { ok: false, error: `文件既不在工作区也不在 HEAD 中: ${safeRel}` };
   }
   return {
     ok: true,
     repoRoot: baseRoot,
     relPath: safeRel,
+    beforeRelPath,
     absPath,
-    beforeExisted: headRes.existed,
-    beforeBuf: headRes.buf,
+    beforeExisted,
+    beforeBuf,
     afterExisted: disk.existed,
     afterBuf: disk.buf,
     canUseLiveRightFile: disk.existed,
     scope: normScope,
     turnNumber: null,
-    leftTag: headRes.existed ? 'HEAD' : 'EMPTY',
+    leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
     rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
     source: 'git-head',
   };
@@ -632,6 +660,7 @@ export interface ResolveAllScopedFilesOptions {
   turnNumber?: number | null;
   fallbackCwd?: string;
   hideNoise?: boolean;
+  includePaths?: string[];
 }
 
 export type ResolveAllScopedFilesResult =
@@ -661,6 +690,7 @@ export async function resolveAllScopedFilesBeforeAfter({
   turnNumber = null,
   fallbackCwd = '',
   hideNoise = false,
+  includePaths,
 }: ResolveAllScopedFilesOptions): Promise<ResolveAllScopedFilesResult> {
   if (!workspace || typeof workspace !== 'string') {
     return { ok: false, error: '缺少 workspace 参数' };
@@ -674,11 +704,20 @@ export async function resolveAllScopedFilesBeforeAfter({
   const baseRoot = gitRoot || wsCanon;
   const normScope = ALLOWED_SCOPES.has(scope) ? scope : 'git';
 
+  const allowedPathSet = Array.isArray(includePaths) && includePaths.length > 0
+    ? new Set(
+        includePaths
+          .map((p) => String(p || '').replace(/\\/g, '/').replace(/^\.\//, ''))
+          .filter(Boolean),
+      )
+    : null;
+
   const targets: Array<{ relPath: string; oldPath: string }> = [];
   const seenRel = new Set<string>();
   const addTarget = (relPath: string, oldPath = ''): void => {
     const norm = String(relPath || '').replace(/\\/g, '/').replace(/^\.\//, '');
     if (!norm || seenRel.has(norm) || isGitInternalPath(norm)) return;
+    if (allowedPathSet && !allowedPathSet.has(norm)) return;
     seenRel.add(norm);
     targets.push({ relPath: norm, oldPath: String(oldPath || '').replace(/\\/g, '/') });
   };
@@ -751,7 +790,7 @@ export async function resolveAllScopedFilesBeforeAfter({
       }
       const hasCodeCandidate = gitCandidates.some((c) => !c.isNoise);
       for (const item of gitCandidates) {
-        if (hideNoise && hasCodeCandidate && item.isNoise) continue;
+        if (!allowedPathSet && hideNoise && hasCodeCandidate && item.isNoise) continue;
         addTarget(item.rel, item.oldPath);
       }
     } catch (err) {
