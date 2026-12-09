@@ -24,6 +24,8 @@ export function createTestEnv(): TestContext {
   mkdirSync(tempAppData, { recursive: true });
   process.env.PLUGIN_DATA = tempDataDir;
   process.env.ANTIGRAVITY_APP_DATA_DIR = tempAppData;
+  process.env.AGY_DIFF_ISOLATED_DATA = '1';
+  delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
 
   return {
     REPO_ROOT,

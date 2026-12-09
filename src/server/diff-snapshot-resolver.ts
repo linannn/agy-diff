@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { isGeneratedPath, parseStatusMapZ } from './diff-engine.ts';
@@ -520,6 +520,17 @@ export async function resolveScopedFileBeforeAfter({
 
   const gitRoot = await resolveGitTopLevel(wsCanon);
   const baseRoot = gitRoot || wsCanon;
+  const leafChecked = resolvePathInsideRoot(baseRoot, relPath, { allowMissing: true, resolveLeafSymlink: false });
+  if (!leafChecked.ok) {
+    return { ok: false, error: leafChecked.error };
+  }
+  try {
+    if (lstatSync(leafChecked.absPath).isSymbolicLink()) {
+      return { ok: false, error: '符号链接暂不支持外部 IDE Diff，请直接在侧边栏查看链接指向变更' };
+    }
+  } catch {
+    // File missing on disk (e.g. deleted file): continue resolving HEAD/snapshot
+  }
   const checked = resolvePathInsideRoot(baseRoot, relPath, { allowMissing: true });
   if (!checked.ok) {
     return { ok: false, error: checked.error };
@@ -575,6 +586,7 @@ export async function resolveScopedFileBeforeAfter({
             }
           }
           const hasLaterTurnOps = laterTurnIdx >= 0;
+          const isHistoricalTurn = turnIdx < scopedTurns.length - 1;
 
           const { entries } = loadRewindIndex();
           const convEntries = entries.filter((e) => e.conversationId === conversationId && e.canonAbs === absPath);
@@ -603,7 +615,7 @@ export async function resolveScopedFileBeforeAfter({
           }
 
           if (beforeState) {
-            if (!hasLaterTurnOps) {
+            if (!isHistoricalTurn) {
               return {
                 ok: true,
                 repoRoot: baseRoot,
@@ -621,7 +633,7 @@ export async function resolveScopedFileBeforeAfter({
                 source: 'turn-snapshot',
               };
             }
-            // Historical turn with later turns touching this file -> reconstruct exact post-turn state
+            // Historical turn -> reconstruct exact post-turn state so later turns/manual edits do not leak in
             if (!beforeState.buf.includes(0)) {
               const fwd = applyForwardOpsToText(
                 beforeState.existed ? beforeState.buf.toString('utf-8') : '',
@@ -665,6 +677,24 @@ export async function resolveScopedFileBeforeAfter({
                 source: 'turn-snapshot-next',
               };
             }
+            if (!hasLaterTurnOps) {
+              return {
+                ok: true,
+                repoRoot: baseRoot,
+                relPath: safeRel,
+                absPath,
+                beforeExisted: beforeState.existed,
+                beforeBuf: beforeState.buf,
+                afterExisted: disk.existed,
+                afterBuf: disk.buf,
+                canUseLiveRightFile: false,
+                scope: 'turn',
+                turnNumber: chosenTurn.turnNumber,
+                leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
+                rightTag: `T${chosenTurn.turnNumber}-AFTER`,
+                source: 'turn-snapshot',
+              };
+            }
           }
 
           // No usable PreToolUse snapshot: try reverse-patching from nextState or live disk file
@@ -672,7 +702,7 @@ export async function resolveScopedFileBeforeAfter({
           const anchorAfter = usedNextState && nextState
             ? { text: nextState.buf.toString('utf-8'), existed: true, canLive: false }
             : (disk.existed && !disk.buf.includes(0)
-                ? { text: disk.buf.toString('utf-8'), existed: true, canLive: !hasLaterTurnOps }
+                ? { text: disk.buf.toString('utf-8'), existed: true, canLive: !isHistoricalTurn }
                 : null);
 
           if (anchorAfter) {
@@ -703,7 +733,7 @@ export async function resolveScopedFileBeforeAfter({
                   beforeBuf: revTurn.existed ? Buffer.from(revTurn.text, 'utf-8') : Buffer.alloc(0),
                   afterExisted: true,
                   afterBuf: Buffer.from(afterText, 'utf-8'),
-                  canUseLiveRightFile: !hasLaterTurnOps && disk.existed,
+                  canUseLiveRightFile: !isHistoricalTurn && disk.existed,
                   scope: 'turn',
                   turnNumber: chosenTurn.turnNumber,
                   leftTag: `T${chosenTurn.turnNumber}-BEFORE`,
@@ -984,6 +1014,19 @@ export async function resolveAllScopedFilesBeforeAfter({
       return { ok: false, error: '当前视图缺少对话 ID，无法生成会话级对比' };
     }
     label = 'session';
+    let renameMap = new Map<string, string>();
+    if (gitRoot) {
+      try {
+        const { stdout } = await execFileAsync(
+          'git',
+          ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uno'],
+          { cwd: gitRoot, maxBuffer: 8 * 1024 * 1024, timeout: 5000 },
+        );
+        renameMap = parseStatusMapZ(stdout).renameMap;
+      } catch {
+        // Non-fatal: fall back to direct path lookup
+      }
+    }
     const convInfo = getConversationEditedPaths(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
     const agentState = loadAgentEditsState();
     const hookEdits = Array.isArray(agentState?.editsByConversation?.[conversationId])
@@ -994,7 +1037,7 @@ export async function resolveAllScopedFilesBeforeAfter({
       const canon = canonicalizePath(rawPath);
       if (!isDirectMemberOfRoot(baseRoot, canon)) continue;
       const rel = relative(baseRoot, canon).replace(/\\/g, '/');
-      if (isStrictSubpath(rel)) addTarget(rel);
+      if (isStrictSubpath(rel)) addTarget(rel, renameMap.get(rel) || '');
     }
   } else if (normScope === 'git' && gitRoot) {
     label = 'git';

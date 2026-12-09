@@ -264,6 +264,7 @@ function unwrapJsCallable(valNode: Parser.SyntaxNode | null | undefined, depth =
 
 function walkGeneric(node: Parser.SyntaxNode, lang: string, classStack: string[], out: AstSymbol[]): void {
   const type = node.type;
+  let childClassStack = classStack;
 
   if (
     type === 'class_declaration'
@@ -342,6 +343,8 @@ function walkGeneric(node: Parser.SyntaxNode, lang: string, classStack: string[]
         nameLine: (nameNode ? nameNode.startPosition.row : node.startPosition.row) + 1,
       });
     }
+    // Reset classStack inside function/method bodies so nested local defs do not inherit enclosing class
+    childClassStack = [];
   }
 
   // JS/TS const/let arrow functions, React components, class arrow fields, and object property functions
@@ -408,7 +411,16 @@ function walkGeneric(node: Parser.SyntaxNode, lang: string, classStack: string[]
     }
   }
 
-  for (const child of node.namedChildren) walkGeneric(child, lang, classStack, out);
+  if (
+    type === 'arrow_function'
+    || type === 'function_expression'
+    || type === 'generator_function'
+    || type === 'function'
+  ) {
+    childClassStack = [];
+  }
+
+  for (const child of node.namedChildren) walkGeneric(child, lang, childClassStack, out);
 }
 
 export async function extractAstSymbols(sourceText: string, absPath: string): Promise<AstExtractionResult> {

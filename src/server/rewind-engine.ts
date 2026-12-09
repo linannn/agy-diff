@@ -1287,7 +1287,7 @@ export async function rewindChanges({
             source: 'git-head',
             unstageAfter: true,
           });
-        } else if (statusRes.found && ((statusRes.xy === '??' && checked.exists) || statusRes.xy[0] === 'A')) {
+        } else if (statusRes.found && ((statusRes.xy === '??' && checked.exists) || statusRes.xy[0] === 'A' || statusRes.xy === ' A')) {
           label = checked.exists
             ? `移除新建文件 ${basename(checked.relPath)}`
             : `取消暂存新建文件 ${basename(checked.relPath)}`;
@@ -1298,7 +1298,7 @@ export async function rewindChanges({
             gitRel,
             action: 'delete',
             source: 'git-untracked',
-            unstageAfter: statusRes.xy[0] === 'A',
+            unstageAfter: statusRes.xy[0] === 'A' || statusRes.xy === ' A',
           });
         } else {
           return {

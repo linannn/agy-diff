@@ -11,7 +11,7 @@ import { IDE_SPECS, buildUrl } from '../../src/server/ide-manager.ts';
 import { parseVsCodeStorageJson } from '../../src/server/ide-workspace-detector.ts';
 import { canonicalizePath } from '../../src/server/path-safety.ts';
 import { discoverSessionTargets, isDirectMemberOfRoot } from '../../src/server/worktree-discovery.ts';
-import { loadAgentEditsState } from '../../src/server/prefs-store.ts';
+import { getAllDataDirs, loadAgentEditsState } from '../../src/server/prefs-store.ts';
 import { invalidateRewindCaches, rewindChanges, undoRewind } from '../../src/server/rewind-engine.ts';
 import { releaseExclusiveLock, tryAcquireExclusiveLock } from '../../src/server/runtime-utils.ts';
 import { runStorageCleanup } from '../../src/server/storage-manager.ts';
@@ -1201,6 +1201,25 @@ export async function run(ctx: TestContext): Promise<void> {
     if (prevUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = prevUserProfile;
     invalidateTranscriptCache(leakConv);
+  }
+
+  // 17y2. Isolated test data env must never touch host plugin_data even if ANTIGRAVITY_EXECUTABLE_DATA_DIR is set
+  const fakeHostRoot = join(tempRoot, 'd01-fake-host');
+  const fakeExecData = join(fakeHostRoot, 'sidecar_data', 'agy-diff', 'diff_panel', 'data');
+  const fakeHostPluginCache = join(fakeHostRoot, 'plugin_data', 'agy-diff', 'diff-cache');
+  mkdirSync(fakeExecData, { recursive: true });
+  mkdirSync(fakeHostPluginCache, { recursive: true });
+  const fakeHostMarker = join(fakeHostPluginCache, 'host-keep.txt');
+  writeFileSync(fakeHostMarker, 'do-not-delete', 'utf-8');
+  const prevExecData = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = fakeExecData;
+  try {
+    assert.deepEqual(getAllDataDirs(), [tempDataDir], 'Isolated test env must only enumerate tempDataDir even when ANTIGRAVITY_EXECUTABLE_DATA_DIR is present');
+    await runStorageCleanup({ mode: 'manual' });
+    assert.equal(existsSync(fakeHostMarker), true, 'Manual cleanup in isolated test env must never delete host plugin_data files');
+  } finally {
+    if (prevExecData === undefined) delete process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+    else process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = prevExecData;
   }
 
   // 17z. D16, D21, D22: Non-Git fs signature invalidates on delete; i18n preserves literal $&/$$; untracked binary/large exposes reasonCode

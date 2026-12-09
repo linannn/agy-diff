@@ -736,5 +736,23 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal(retryRw.ok, true, `Confirmed create rewind failed: ${retryRw.error}`);
   assert.equal(existsSync(retryCreatedFile), false, 'Confirmed newly created file must still be deleted on turn rewind');
 
+  // Intent-to-add (`git add -N`, porcelain status ` A`) must succeed on git rewind and restore cleanly on Undo
+  const itaFile = join(rwRepo, 'intent-new.ts');
+  writeFileSync(itaFile, 'export const intentAdded = 1;\n', 'utf-8');
+  execFileSync('git', ['add', '-N', 'intent-new.ts'], { cwd: rwRepo });
+  const itaStatusBefore = execFileSync('git', ['status', '--porcelain=v1', '--', 'intent-new.ts'], { cwd: rwRepo, encoding: 'utf-8' });
+  assert.equal(itaStatusBefore.slice(0, 2), ' A', 'git add -N should produce intent-to-add status " A"');
+  const itaRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'intent-new.ts' });
+  assert.equal(itaRw.ok, true, `Intent-to-add git rewind failed: ${itaRw.error}`);
+  assert.equal(existsSync(itaFile), false, 'Intent-to-add file must be deleted after git rewind');
+  const itaStatusAfter = execFileSync('git', ['status', '--porcelain=v1', '--', 'intent-new.ts'], { cwd: rwRepo, encoding: 'utf-8' }).trim();
+  assert.equal(itaStatusAfter, '', 'Intent-to-add index entry must be cleared after git rewind');
+  assert.ok(itaRw.undoId);
+  const itaUndo = await undoRewind({ workspace: rwRepo, undoId: itaRw.undoId });
+  assert.equal(itaUndo.ok, true, `Intent-to-add undo failed: ${itaUndo.error}`);
+  assert.equal(readFileSync(itaFile, 'utf-8'), 'export const intentAdded = 1;\n', 'Undo must restore intent-to-add file contents');
+  execFileSync('git', ['rm', '-f', '--ignore-unmatch', 'intent-new.ts'], { cwd: rwRepo, stdio: 'ignore' });
+  rmSync(itaFile, { force: true });
+
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }

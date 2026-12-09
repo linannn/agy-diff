@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { analyzeWorkspaceDiff, getSingleFileDiff } from '../../src/server/diff-engine.ts';
 import { resolveAllScopedFilesBeforeAfter, resolveScopedFileBeforeAfter } from '../../src/server/diff-snapshot-resolver.ts';
@@ -1016,6 +1016,132 @@ export async function run(ctx: TestContext): Promise<void> {
     assert.ok((statsWithBatch.diffCacheBytes ?? 0) >= v1.length, 'getStorageStats must count files inside diff-cache/batch-* subdirectories');
     await runStorageCleanup({ mode: 'manual' });
     assert.equal(existsSync(join(tempDataDir, 'diff-cache', 'batch-turn-1-abcd1234')), false, 'Manual cleanup must recursively remove diff-cache/batch-* directories');
+
+    // 16f. Historical turn not touched by later turns must isolate post-turn manual edits;
+    // session batch diff must preserve staged Git rename mapping; in-repo symlink retarget must explain sidebar fallback
+    const extraDiffRepo = join(tempRoot, 'extra-diff-cases');
+    initGitRepo(extraDiffRepo);
+    const histFile = join(extraDiffRepo, 'only-t1.ts');
+    const t2OtherFile = join(extraDiffRepo, 'only-t2.ts');
+    const oldRenamedFile = join(extraDiffRepo, 'old-name.txt');
+    const oneTarget = join(extraDiffRepo, 'one.txt');
+    const twoTarget = join(extraDiffRepo, 'two.txt');
+    writeFileSync(histFile, 'export const h = 1;\n', 'utf-8');
+    writeFileSync(t2OtherFile, 'export const o = 1;\n', 'utf-8');
+    writeFileSync(oldRenamedFile, 'before rename line\n', 'utf-8');
+    writeFileSync(oneTarget, 'one contents\n', 'utf-8');
+    writeFileSync(twoTarget, 'two contents\n', 'utf-8');
+    let extraSymlinkOk = true;
+    try {
+      symlinkSync('one.txt', join(extraDiffRepo, 'active'));
+    } catch (err: unknown) {
+      if (process.platform === 'win32' && (err as NodeJS.ErrnoException)?.code === 'EPERM') extraSymlinkOk = false;
+      else throw err;
+    }
+    execFileSync('git', ['add', '.'], { cwd: extraDiffRepo });
+    execFileSync('git', ['commit', '-m', 'init extra diff cases'], { cwd: extraDiffRepo, stdio: 'ignore' });
+
+    // Stage rename and edit new path
+    execFileSync('git', ['mv', 'old-name.txt', 'new-name.txt'], { cwd: extraDiffRepo });
+    const newRenamedFile = join(extraDiffRepo, 'new-name.txt');
+    writeFileSync(newRenamedFile, 'before rename line\nedited by agent\n', 'utf-8');
+    // Turn 1 edits histFile (v1 -> v2), Turn 2 edits only t2OtherFile + newRenamedFile, then user appends manual-only to histFile
+    writeFileSync(histFile, 'export const h = 2;\n// manual-only\n', 'utf-8');
+    writeFileSync(t2OtherFile, 'export const o = 2;\n', 'utf-8');
+
+    const extraConv = '57777777-6666-4666-8666-666666666666';
+    const extraLogs = join(tempAppData, 'brain', extraConv, '.system_generated', 'logs');
+    mkdirSync(extraLogs, { recursive: true });
+    const canonHistFile = canonicalizePath(histFile);
+    const canonT2Other = canonicalizePath(t2OtherFile);
+    const canonNewRenamed = canonicalizePath(newRenamedFile);
+    writeFileSync(
+      join(extraLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-01T12:00:00Z', content: 'Turn 1' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T12:00:02Z',
+          tool_calls: [{ id: 'ex_t1', name: 'edit_file', args: { Path: canonHistFile, Target: 'export const h = 1;', Replacement: 'export const h = 2;' } }],
+        }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'ex_t1', content: `Made 1 replacement in ${canonHistFile} starting at line 1` }),
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-01T12:01:00Z', content: 'Turn 2' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T12:01:02Z',
+          tool_calls: [
+            { id: 'ex_t2_a', name: 'edit_file', args: { Path: canonT2Other, Target: 'export const o = 1;', Replacement: 'export const o = 2;' } },
+            { id: 'ex_t2_b', name: 'edit_file', args: { Path: canonNewRenamed, Target: 'before rename line', Replacement: 'before rename line\nedited by agent' } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'ex_t2_a', content: `Made 1 replacement in ${canonT2Other} starting at line 1` }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'ex_t2_b', content: `Made 1 replacement in ${canonNewRenamed} starting at line 1` }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const hBefore = 'export const h = 1;\n';
+    const hashHBefore = createHash('sha256').update(hBefore).digest('hex');
+    const oBefore = 'export const o = 1;\n';
+    const hashOBefore = createHash('sha256').update(oBefore).digest('hex');
+    mkdirSync(blobsDir16, { recursive: true });
+    writeFileSync(join(blobsDir16, hashHBefore), hBefore, 'utf-8');
+    writeFileSync(join(blobsDir16, hashOBefore), oBefore, 'utf-8');
+    appendFileSync(
+      join(tempDataDir, 'rewind-index.jsonl'),
+      [
+        JSON.stringify({ id: 'ckpt_ex_1', ts: Date.parse('2026-12-01T12:00:01Z'), conversationId: extraConv, toolCallId: 'ex_t1', absPath: canonHistFile, existed: true, blobHash: hashHBefore, size: hBefore.length }),
+        JSON.stringify({ id: 'ckpt_ex_2', ts: Date.parse('2026-12-01T12:01:01Z'), conversationId: extraConv, toolCallId: 'ex_t2_a', absPath: canonT2Other, existed: true, blobHash: hashOBefore, size: oBefore.length }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    invalidateRewindCaches();
+
+    const histTurn1 = await resolveScopedFileBeforeAfter({
+      workspace: extraDiffRepo,
+      relPath: 'only-t1.ts',
+      scope: 'turn',
+      conversationId: extraConv,
+      turnNumber: 1,
+    });
+    assert.ok(histTurn1.ok);
+    assert.equal(histTurn1.beforeBuf.toString('utf-8'), 'export const h = 1;\n');
+    assert.equal(histTurn1.afterBuf.toString('utf-8'), 'export const h = 2;\n', 'Historical turn diff must NOT include manual edits made after subsequent turns');
+    assert.equal(histTurn1.canUseLiveRightFile, false, 'Historical turn diff must NOT open live disk file');
+
+    const latestTurn2 = await resolveScopedFileBeforeAfter({
+      workspace: extraDiffRepo,
+      relPath: 'only-t2.ts',
+      scope: 'turn',
+      conversationId: extraConv,
+      turnNumber: 2,
+    });
+    assert.ok(latestTurn2.ok);
+    assert.equal(latestTurn2.canUseLiveRightFile, true, 'Latest turn keeps live disk right file for direct editing');
+
+    const sessionBatch = await resolveAllScopedFilesBeforeAfter({
+      workspace: extraDiffRepo,
+      scope: 'session',
+      conversationId: extraConv,
+    });
+    assert.ok(sessionBatch.ok);
+    const renamedSnap = sessionBatch.files.find((f) => f.relPath === 'new-name.txt');
+    assert.ok(renamedSnap, 'Session batch diff must include edited renamed file');
+    assert.equal(renamedSnap.beforeExisted, true, 'Session batch diff must resolve HEAD via rename oldPath instead of treating as new file');
+    assert.equal(renamedSnap.beforeBuf.toString('utf-8'), 'before rename line\n');
+
+    if (extraSymlinkOk) {
+      rmSync(join(extraDiffRepo, 'active'));
+      symlinkSync('two.txt', join(extraDiffRepo, 'active'));
+      const symRes = await resolveScopedFileBeforeAfter({
+        workspace: extraDiffRepo,
+        relPath: 'active',
+        scope: 'git',
+      });
+      assert.equal(symRes.ok, false, 'In-repo symlink retarget must fail cleanly instead of diffing target against itself');
+      if (!symRes.ok) {
+        assert.match(symRes.error, /符号链接/);
+      }
+    }
   }
   console.log('   ✓ Smart opened-IDE detection, clean IDE errors, historical turn diff & batch diff passed');
 }

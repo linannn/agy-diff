@@ -43,6 +43,41 @@ export const handlers = {
   assert.ok(tsxAst.symbols.some((s) => s.name === 'onSubmit'));
   assert.ok(tsxAst.symbols.some((s) => s.name === 'handleCancel'));
 
+  const tsNestedAst = await extractAstSymbols(
+    [
+      'class Page {',
+      '  render() {',
+      '    function local() { return 1; }',
+      '    const helper = () => 2;',
+      '    class LocalWidget {',
+      '      draw() { return local() + helper(); }',
+      '    }',
+      '    return new LocalWidget().draw();',
+      '  }',
+      '  onTap = () => {',
+      '    function innerTap() { return true; }',
+      '    return innerTap();',
+      '  };',
+      '}',
+      '',
+    ].join('\n'),
+    '/virtual/page.ts',
+  );
+  const pageRender = tsNestedAst.symbols.find((s) => s.fullName === 'Page.render');
+  assert.ok(pageRender && pageRender.kind === 'method' && pageRender.className === 'Page');
+  const tsLocalFn = tsNestedAst.symbols.find((s) => s.name === 'local');
+  assert.ok(tsLocalFn && tsLocalFn.kind === 'function' && tsLocalFn.className === '' && tsLocalFn.fullName === 'local', 'JS/TS local function inside class method must NOT inherit enclosing class');
+  const tsHelperFn = tsNestedAst.symbols.find((s) => s.name === 'helper');
+  assert.ok(tsHelperFn && tsHelperFn.kind === 'function' && tsHelperFn.className === '' && tsHelperFn.fullName === 'helper', 'JS/TS local arrow function inside class method must NOT inherit enclosing class');
+  const tsLocalCls = tsNestedAst.symbols.find((s) => s.name === 'LocalWidget');
+  assert.ok(tsLocalCls && tsLocalCls.kind === 'class' && tsLocalCls.className === '' && tsLocalCls.fullName === 'LocalWidget');
+  const tsLocalDraw = tsNestedAst.symbols.find((s) => s.name === 'draw');
+  assert.ok(tsLocalDraw && tsLocalDraw.kind === 'method' && tsLocalDraw.className === 'LocalWidget' && tsLocalDraw.fullName === 'LocalWidget.draw');
+  const tsOnTap = tsNestedAst.symbols.find((s) => s.fullName === 'Page.onTap');
+  assert.ok(tsOnTap && tsOnTap.kind === 'method' && tsOnTap.className === 'Page');
+  const tsInnerTap = tsNestedAst.symbols.find((s) => s.name === 'innerTap');
+  assert.ok(tsInnerTap && tsInnerTap.kind === 'function' && tsInnerTap.className === '' && tsInnerTap.fullName === 'innerTap', 'JS/TS local function inside class arrow field must NOT inherit enclosing class');
+
   const pyAst = await extractAstSymbols(
     [
       'class UserService:',
