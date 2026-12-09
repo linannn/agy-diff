@@ -642,5 +642,99 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal(existsSync(adFile), false, 'AD undo must keep working tree file absent while restoring staged blob');
   assert.equal(execFileSync('git', ['show', ':staged-gone.ts'], { cwd: adRepo, encoding: 'utf-8' }), 'export const gone = 1;\n');
 
+  // v2.2.3 revised D01: Aborted native write_file/edit_file with PreToolUse snapshot must NOT delete user draft or overwrite user edit
+  const abortedConv = 'd1111111-2222-4333-8444-555555555555';
+  const abortedLogs = join(tempAppData, 'brain', abortedConv, '.system_generated', 'logs');
+  mkdirSync(abortedLogs, { recursive: true });
+  const userDraftFile = join(rwRepo, 'user-draft-after-abort.ts');
+  const userEditedFile = join(rwRepo, 'user-edited-after-abort.ts');
+  writeFileSync(userEditedFile, 'export const v = "before";\n', 'utf-8');
+  const abortedTs = Date.now();
+  execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+    cwd: tempRoot,
+    input: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: abortedConv,
+      workspacePaths: [rwRepo],
+      toolCall: { id: 'aborted-create-1', name: 'write_file', args: { Path: userDraftFile } },
+    }),
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    encoding: 'utf-8',
+  });
+  execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+    cwd: tempRoot,
+    input: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: abortedConv,
+      workspacePaths: [rwRepo],
+      toolCall: { id: 'aborted-edit-1', name: 'edit_file', args: { Path: userEditedFile } },
+    }),
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    encoding: 'utf-8',
+  });
+  // Native tool calls aborted (no GENERIC receipt), then user creates draft & edits existing file manually
+  writeFileSync(userDraftFile, 'export const draft = "precious user work";\n', 'utf-8');
+  writeFileSync(userEditedFile, 'export const v = "manual user edit";\n', 'utf-8');
+  writeFileSync(
+    join(abortedLogs, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(abortedTs - 500).toISOString(), content: 'Aborted native ops' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(abortedTs + 100).toISOString(),
+        tool_calls: [
+          { id: 'aborted-create-1', name: 'write_file', args: { Path: canonicalizePath(userDraftFile), Content: 'agent draft\n' } },
+          { id: 'aborted-edit-1', name: 'edit_file', args: { Path: canonicalizePath(userEditedFile), Target: 'before', Replacement: 'agent' } },
+        ],
+      }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateRewindCaches();
+  const abortedTurnRw = await rewindChanges({ workspace: rwRepo, scope: 'turn', conversationId: abortedConv, turnNumber: 1 });
+  assert.equal(abortedTurnRw.ok, false, 'Rewinding a turn with only unconfirmed native ops must fail safely');
+  assert.equal(existsSync(userDraftFile), true, 'User-created draft must NOT be deleted when native write_file never confirmed');
+  assert.equal(readFileSync(userDraftFile, 'utf-8'), 'export const draft = "precious user work";\n');
+  assert.equal(readFileSync(userEditedFile, 'utf-8'), 'export const v = "manual user edit";\n', 'User manual edit must NOT be overwritten when native edit_file never confirmed');
+
+  // If a later confirmed write_file in the same turn actually created the file, turn rewind should still delete it
+  const confirmedAfterAbortConv = 'd2222222-2222-4333-8444-555555555555';
+  const confirmedLogs = join(tempAppData, 'brain', confirmedAfterAbortConv, '.system_generated', 'logs');
+  mkdirSync(confirmedLogs, { recursive: true });
+  const retryCreatedFile = join(rwRepo, 'retry-created.ts');
+  const retryTs = Date.now();
+  execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+    cwd: tempRoot,
+    input: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: confirmedAfterAbortConv,
+      workspacePaths: [rwRepo],
+      toolCall: { id: 'retry-create-1', name: 'write_file', args: { Path: retryCreatedFile } },
+    }),
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    encoding: 'utf-8',
+  });
+  writeFileSync(retryCreatedFile, 'export const created = true;\n', 'utf-8');
+  writeFileSync(
+    join(confirmedLogs, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(retryTs - 500).toISOString(), content: 'Retry create' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(retryTs + 100).toISOString(),
+        tool_calls: [
+          { id: 'retry-create-1', name: 'write_file', args: { Path: canonicalizePath(retryCreatedFile), Content: 'export const created = true;\n' } },
+          { id: 'retry-create-2', name: 'write_file', args: { Path: canonicalizePath(retryCreatedFile), Content: 'export const created = true;\n' } },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'retry-create-2', content: `Created ${canonicalizePath(retryCreatedFile)}` }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateRewindCaches();
+  const retryRw = await rewindChanges({ workspace: rwRepo, scope: 'turn', conversationId: confirmedAfterAbortConv, turnNumber: 1, relPath: 'retry-created.ts' });
+  assert.equal(retryRw.ok, true, `Confirmed create rewind failed: ${retryRw.error}`);
+  assert.equal(existsSync(retryCreatedFile), false, 'Confirmed newly created file must still be deleted on turn rewind');
+
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }

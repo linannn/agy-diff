@@ -30,7 +30,7 @@ When working with AI coding agents in **Antigravity**, reviewing what just chang
 - **Turn Rewind Time-Machine & Automatic Disk Quota Guard**:
   - A `PreToolUse` hook captures deduplicated, content-addressed pre-edit snapshots right before Agent mutations (with safe exact reverse-patch fallback for older turns and Git `HEAD` restore for working-tree files).
   - Rewind an **entire Agent turn** or any **single file** with inline confirmation, automatic pre-rewind Undo backups (`撤销回滚`), and one-click `告知 Agy` attachment to ask the agent to try a different approach.
-  - **Rolling Storage Cap & 1-Click Cleanup**: Dashcam-style rolling byte cap (default 64 MB, FIFO eviction only when exceeded—snapshots stay as long as they fit under the cap) prevents disk bloat, paired with live usage stats and a **Clear Now** button in Settings.
+  - **Rolling Storage Cap & 1-Click Cleanup**: Dashcam-style rolling byte cap (default 64 MB) and 2,000-checkpoint ceiling (FIFO eviction only when exceeded—snapshots stay as long as they fit under both limits) prevent disk bloat, paired with live usage stats and a **Clear Now** button in Settings.
 - **Worktree & Multi-Project Session Switcher (`.worktree/*`)**:
   - Automatically discovers linked and nested Git worktrees (`.worktree/<branch>`, `.worktrees/*`, `worktrees/*`) plus any external repositories edited in the current conversation, auto-follows the worktree/repo your current session is actively editing, and routes IDE jumps and native diffs directly to your standalone worktree IDE window.
 - **One-Click Jump, Native IDE Diff, Stack-Fit Guard & Agy Integration**:

@@ -721,41 +721,67 @@ import {
     }
   }
 
-  function submitReviewComment(text: string): void {
+  let commentSending = false;
+
+  async function submitReviewComment(text: string): Promise<void> {
     const target = state.commentTarget;
-    if (!target || !text.trim()) return;
+    const trimmed = text.trim();
+    if (!target || !trimmed || commentSending) return;
+    target.draft = text;
     const selection = target.codeLine
       ? `${target.relPath}:${target.line} (${target.label})\n${target.codeLine}`
       : `${target.relPath}:${target.line} (${target.label})`;
 
     if (window.sidecar?.ui?.addArtifactComment) {
-      window.sidecar.ui.addArtifactComment({
-        uri: pathToFileUri(target.absPath),
-        comment: text.trim(),
-        selection,
-        pageTitle: `${target.relPath}:L${target.line}`,
-      });
+      commentSending = true;
+      try {
+        await Promise.resolve(window.sidecar.ui.addArtifactComment({
+          uri: pathToFileUri(target.absPath),
+          comment: trimmed,
+          selection,
+          pageTitle: `${target.relPath}:L${target.line}`,
+        }));
+      } catch (err) {
+        showToast({ ok: false, text: t('toastCallErr', { err: getErrorMessage(err) }), cmd: '' });
+        return;
+      } finally {
+        commentSending = false;
+      }
       showToast(
         {
           ok: true,
           text: t('toastCommentAttached', { path: target.relPath, line: target.line }),
-          cmd: text.trim(),
+          cmd: trimmed,
         },
         { autoHideMs: 4500 },
       );
+      if (state.commentTarget === target) {
+        state.commentTarget = null;
+        renderFiles();
+      }
     } else if (window.sidecar?.agent?.sendMessage) {
-      window.sidecar.agent.sendMessage(t('promptCommentFallback', {
-        path: target.relPath,
-        line: target.line,
-        label: target.label,
-        text: text.trim(),
-      }));
+      commentSending = true;
+      try {
+        await Promise.resolve(window.sidecar.agent.sendMessage(t('promptCommentFallback', {
+          path: target.relPath,
+          line: target.line,
+          label: target.label,
+          text: trimmed,
+        })));
+      } catch (err) {
+        showToast({ ok: false, text: t('toastCallErr', { err: getErrorMessage(err) }), cmd: '' });
+        return;
+      } finally {
+        commentSending = false;
+      }
       showToast({ ok: true, text: t('toastCommentSent'), cmd: '' }, { autoHideMs: 3500 });
+      if (state.commentTarget === target) {
+        state.commentTarget = null;
+        renderFiles();
+      }
     } else {
       showToast({ ok: false, text: t('toastCommentUnavail'), cmd: '' });
     }
-    state.commentTarget = null;
-    renderFiles();
   }
 
   function notifyAgyAboutRewind(label: string, filesList: string[]): void {

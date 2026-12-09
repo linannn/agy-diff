@@ -44,12 +44,29 @@ export const handlers = {
   assert.ok(tsxAst.symbols.some((s) => s.name === 'handleCancel'));
 
   const pyAst = await extractAstSymbols(
-    'class UserService:\n    @staticmethod\n    def normalize(name: str) -> str:\n        return name.strip()\n',
+    [
+      'class UserService:',
+      '    @staticmethod',
+      '    def normalize(name: str) -> str:',
+      '        def trim_inner(v: str) -> str:',
+      '            return v.strip()',
+      '        class LocalHelper:',
+      '            def run(self) -> str:',
+      '                return trim_inner(name)',
+      '        return LocalHelper().run()',
+      '',
+    ].join('\n'),
     '/virtual/user_service.py',
   );
   assert.ok(pyAst.symbols.some((s) => s.kind === 'class' && s.name === 'UserService'));
   const norm = pyAst.symbols.find((s) => s.fullName === 'UserService.normalize');
-  assert.ok(norm && norm.startLine === 2 && norm.nameLine === 3);
+  assert.ok(norm && norm.kind === 'method' && norm.startLine === 2 && norm.nameLine === 3);
+  const innerFn = pyAst.symbols.find((s) => s.name === 'trim_inner');
+  assert.ok(innerFn && innerFn.kind === 'function' && innerFn.className === '' && innerFn.fullName === 'trim_inner', 'Nested Python local function must NOT inherit enclosing class name');
+  const localCls = pyAst.symbols.find((s) => s.name === 'LocalHelper');
+  assert.ok(localCls && localCls.kind === 'class' && localCls.className === '' && localCls.fullName === 'LocalHelper');
+  const localMethod = pyAst.symbols.find((s) => s.name === 'run');
+  assert.ok(localMethod && localMethod.kind === 'method' && localMethod.className === 'LocalHelper' && localMethod.fullName === 'LocalHelper.run');
 
   const goAst = await extractAstSymbols(
     'package p\ntype Store[K comparable, V any] struct{}\nfunc (s *Store[K, V]) Get(k K) V { var v V; return v }\n',

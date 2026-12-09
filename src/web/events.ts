@@ -44,7 +44,7 @@ export interface DelegatedEventActions {
   triggerIdeDiff: (relPath: string, oldPath?: string) => Promise<void>;
   triggerOpenAllDiff: () => Promise<void>;
   openInAgy: (absPath: string) => void;
-  submitReviewComment: (text: string) => void;
+  submitReviewComment: (text: string) => void | Promise<void>;
   executeRewindConfirm: () => Promise<void>;
   triggerUndoRewind: (undoId: string) => Promise<void>;
 }

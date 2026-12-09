@@ -1135,6 +1135,10 @@ export async function rewindChanges({
           skipped.push({ path: checked.relPath, reason: '批量编辑尚未确认该文件的落盘状态（或回滚不完整），为防误改已跳过' });
           continue;
         }
+        if (!fileOps.some((o) => o.resolved)) {
+          skipped.push({ path: checked.relPath, reason: '本轮工具调用尚未确认落盘，为防误删或误改已跳过' });
+          continue;
+        }
         const callIds = new Set(fileOps.map((o) => o.callId).filter(Boolean));
         const ckpt = findEarliestCheckpointForTurn(convEntries, {
           conversationId,

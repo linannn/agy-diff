@@ -232,8 +232,8 @@ function walkPython(
         nameLine: (nameNode ? nameNode.startPosition.row : node.startPosition.row) + 1,
       });
     }
-    // Recurse for nested helper functions/classes inside functions
-    for (const child of node.namedChildren) walkPython(child, classStack, out, null);
+    // Recurse for nested helper functions/classes inside functions (reset classStack so local defs do not inherit enclosing class)
+    for (const child of node.namedChildren) walkPython(child, [], out, null);
     return;
   }
 
