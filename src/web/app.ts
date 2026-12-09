@@ -402,6 +402,10 @@ import {
       state.rewindConfirm = null;
       state.commentTarget = null;
       state.etag = '';
+      if (state.toast) {
+        clearTimeout(runtime.toastTimer);
+        state.toast = null;
+      }
     }
     if (anchorOverride !== undefined && anchorOverride) {
       state.clientWorkspace = anchorOverride;
@@ -419,6 +423,10 @@ import {
       state.selectedTurn = null;
       state.rewindConfirm = null;
       state.etag = '';
+      if (state.toast) {
+        clearTimeout(runtime.toastTimer);
+        state.toast = null;
+      }
     }
     if (force) {
       state.loading = true;
@@ -500,7 +508,7 @@ import {
           state.expandedByUser.clear();
           state.collapsedSections.clear();
           state.commentTarget = null;
-          if (state.toast?.tone === 'warn') {
+          if (prevWorkspace && state.toast) {
             clearTimeout(runtime.toastTimer);
             state.toast = null;
           }
@@ -784,24 +792,48 @@ import {
     }
   }
 
-  function notifyAgyAboutRewind(label: string, filesList: string[]): void {
+  let rewindNotifying = false;
+
+  async function notifyAgyAboutRewind(
+    label: string,
+    filesList: string[],
+    targetWorkspace = state.workspace,
+  ): Promise<void> {
+    if (rewindNotifying) return;
     const sep = activeLang() === 'zh' ? '、' : ', ';
     const paths = (filesList || []).slice(0, 8).map((p) => `\`${p}\``).join(sep);
     const msg = t('promptRewindMsg', {
       label,
       filesPart: paths ? t('promptRewindFilesPart', { paths }) : '',
     });
-    const firstAbs = filesList?.[0] ? joinWorkspacePath(state.workspace, filesList[0]) : state.workspace;
+    const ws = targetWorkspace || state.workspace;
+    const firstAbs = filesList?.[0] ? joinWorkspacePath(ws, filesList[0]) : ws;
     if (window.sidecar?.ui?.addArtifactComment && firstAbs) {
-      window.sidecar.ui.addArtifactComment({
-        uri: pathToFileUri(firstAbs),
-        comment: msg,
-        selection: `Rewind: ${label}`,
-        pageTitle: `Rewind: ${label}`,
-      });
+      rewindNotifying = true;
+      try {
+        await Promise.resolve(window.sidecar.ui.addArtifactComment({
+          uri: pathToFileUri(firstAbs),
+          comment: msg,
+          selection: `Rewind: ${label}`,
+          pageTitle: `Rewind: ${label}`,
+        }));
+      } catch (err) {
+        showToast({ ok: false, text: t('toastCallErr', { err: getErrorMessage(err) }), cmd: '' });
+        return;
+      } finally {
+        rewindNotifying = false;
+      }
       showToast({ ok: true, text: t('toastRewindNoteAttached'), cmd: '' }, { autoHideMs: 4000 });
     } else if (window.sidecar?.agent?.sendMessage) {
-      window.sidecar.agent.sendMessage(msg);
+      rewindNotifying = true;
+      try {
+        await Promise.resolve(window.sidecar.agent.sendMessage(msg));
+      } catch (err) {
+        showToast({ ok: false, text: t('toastCallErr', { err: getErrorMessage(err) }), cmd: '' });
+        return;
+      } finally {
+        rewindNotifying = false;
+      }
       showToast({ ok: true, text: t('toastRewindNoteSent'), cmd: '' }, { autoHideMs: 3500 });
     } else {
       showToast({ ok: false, text: t('toastRewindNoteUnavail'), cmd: '' }, { autoHideMs: 3500 });
@@ -811,12 +843,13 @@ import {
   async function executeRewindConfirm(): Promise<void> {
     const cfg = state.rewindConfirm;
     if (!cfg || state.rewindBusy) return;
+    const rewindWorkspace = state.workspace;
     state.rewindBusy = true;
     render();
     try {
       const convId = activeConvId();
       const res = await apiPost<RewindResult>('/api/rewind', {
-        workspace: state.workspace,
+        workspace: rewindWorkspace,
         anchor: state.anchorWorkspace || state.clientWorkspace || '',
         scope: cfg.scope,
         conversationId: convId,
@@ -854,11 +887,11 @@ import {
             ...(undoId ? [{
               label: t('undoRewindBtn'),
               primary: true,
-              onClick: () => triggerUndoRewind(undoId),
+              onClick: () => { void triggerUndoRewind(undoId, rewindWorkspace); },
             }] : []),
             {
               label: t('tellAgyBtn'),
-              onClick: () => notifyAgyAboutRewind(res.label || cfg.fileName || t('thisTurnTag'), affectedPaths),
+              onClick: () => { void notifyAgyAboutRewind(res.label || cfg.fileName || t('thisTurnTag'), affectedPaths, rewindWorkspace); },
             },
           ],
         },
@@ -877,13 +910,13 @@ import {
     }
   }
 
-  async function triggerUndoRewind(undoId: string): Promise<void> {
+  async function triggerUndoRewind(undoId: string, targetWorkspace = state.workspace): Promise<void> {
     if (!undoId || state.rewindBusy) return;
     state.rewindBusy = true;
     render();
     try {
       const res = await apiPost<UndoRewindResult>('/api/rewind-undo', {
-        workspace: state.workspace,
+        workspace: targetWorkspace || state.workspace,
         undoId,
       });
       state.rewindBusy = false;

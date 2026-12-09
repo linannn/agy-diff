@@ -93,6 +93,9 @@ export interface TurnTimeWindow {
 const indexFileCache = new Map<string, { sig: string; entries: RewindCheckpointEntry[]; updatedAt: number }>();
 const undoFileCache = new Map<string, { sig: string; records: UndoRecord[] }>();
 const rewindInfoCache = new Map<string, RewindInfo>();
+// Tracks undoIds whose files were already restored on disk when the final lock-protected
+// `consumed: true` write timed out, preventing stale Undo banners and duplicate replays.
+const locallyConsumedUndoIds = new Set<string>();
 const workspaceMutex = new Map<string, Promise<void>>();
 
 export function invalidateRewindCaches(): void {
@@ -415,9 +418,12 @@ async function saveUndoRecord(record: UndoRecord): Promise<void> {
   const storageDir = getPrimaryStorageDir();
   await withUndoStoreLock(storageDir, () => {
     undoFileCache.delete(join(storageDir, 'rewind-undo.json'));
-    const records = loadUndoRecords().filter((r) => r && r.undoId !== record.undoId);
+    const records = loadUndoRecords()
+      .filter((r) => r && r.undoId !== record.undoId)
+      .map((r) => (!r.consumed && locallyConsumedUndoIds.has(r.undoId) ? { ...r, consumed: true } : r));
     records.push(record);
     writeUndoRecords(storageDir, records);
+    locallyConsumedUndoIds.clear();
   });
 }
 
@@ -554,7 +560,7 @@ export function getRewindInfo(
   let lastUndo: UndoSummary | null = null;
   for (let i = records.length - 1; i >= 0; i--) {
     const r = records[i];
-    if (!r || r.consumed) continue;
+    if (!r || r.consumed || locallyConsumedUndoIds.has(r.undoId)) continue;
     if (rootCanon && r.workspace !== rootCanon) continue;
     if ((r.ts || 0) < cutoff) continue;
     lastUndo = {
@@ -1268,6 +1274,12 @@ export async function rewindChanges({
         const origAbsCandidate = join(gitRoot, statusRes.origPath);
         const origChecked = validateSafeRewindTarget(gitRoot, origAbsCandidate);
         if (!origChecked.ok) return { ok: false, error: origChecked.error };
+        if (origChecked.exists) {
+          return {
+            ok: false,
+            error: `原路径 ${origChecked.relPath} 已被其他文件占用，为防覆盖已拒绝自动撤销重命名，请先分别处理`,
+          };
+        }
         const origHead = await readGitHeadFileStrict(gitRoot, origChecked.relPath);
         if (origHead.status !== 'found') {
           return {
@@ -1302,6 +1314,12 @@ export async function rewindChanges({
         const headObj = await readGitHeadFileStrict(gitRoot, gitRel);
         if (headObj.status === 'error') {
           return { ok: false, error: headObj.error };
+        }
+        if (statusRes.found && (statusRes.xy === '??' || statusRes.xy === ' A') && headObj.status === 'found') {
+          return {
+            ok: false,
+            error: `路径 ${checked.relPath} 同时存在未跟踪新文件与 Git HEAD 历史记录（可能涉及重命名或暂存删除），为防覆盖或破坏暂存区已拒绝自动撤回，请分别处理`,
+          };
         }
         if (headObj.status === 'found') {
           label = `恢复 ${basename(checked.relPath)} 至 HEAD`;
@@ -1603,7 +1621,7 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
     if (canonicalizePath(rec.workspace) !== rootCanon) {
       return { ok: false, error: '工作区不匹配，拒绝执行撤销' };
     }
-    if (rec.consumed) {
+    if (rec.consumed || locallyConsumedUndoIds.has(undoId)) {
       return { ok: false, error: '该回滚记录已撤销过' };
     }
 
@@ -1725,7 +1743,9 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
     try {
       await withUndoStoreLock(storageDir, () => {
         undoFileCache.delete(join(storageDir, 'rewind-undo.json'));
-        const latestRecords = loadUndoRecords();
+        const latestRecords = loadUndoRecords().map((r) => (
+          r && !r.consumed && locallyConsumedUndoIds.has(r.undoId) ? { ...r, consumed: true } : r
+        ));
         const latestIdx = latestRecords.findIndex((r) => r && r.undoId === undoId);
         if (latestIdx >= 0) {
           if (remainingEntries.length > 0) {
@@ -1734,11 +1754,15 @@ export async function undoRewind({ workspace, undoId }: UndoRewindOptions): Prom
             latestRecords[latestIdx] = { ...latestRecords[latestIdx], consumed: true };
           }
           writeUndoRecords(storageDir, latestRecords);
+          locallyConsumedUndoIds.clear();
         }
       }, { waitMs: 2000 });
     } catch {
       // Lock busy after files were already restored: never write unlocked or fail a completed undo;
-      // post-state divergence checks protect against duplicate replay.
+      // track in-process consumption so UI hides the Undo button and retries are cleanly rejected.
+      if (remainingEntries.length === 0) {
+        locallyConsumedUndoIds.add(undoId);
+      }
     }
     rewindInfoCache.clear();
 

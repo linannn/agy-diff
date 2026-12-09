@@ -860,5 +860,63 @@ export async function run(ctx: TestContext): Promise<void> {
     execFileSync('git', ['checkout', '--', 'service.ts'], { cwd: rwRepo, stdio: 'ignore' });
   }
 
+  // D02: After `git mv api.ts impl.ts` + creating a new untracked `api.ts` wrapper,
+  // rewinding `impl.ts` must NOT overwrite `api.ts`, and rewinding `api.ts` must NOT restore HEAD / break the rename.
+  const splitOrigFile = join(rwRepo, 'split-api.ts');
+  const splitMovedFile = join(rwRepo, 'split-impl.ts');
+  writeFileSync(splitOrigFile, 'export const api = "head-impl";\n', 'utf-8');
+  execFileSync('git', ['add', 'split-api.ts'], { cwd: rwRepo });
+  execFileSync('git', ['commit', '-m', 'add split-api'], { cwd: rwRepo, stdio: 'ignore' });
+  execFileSync('git', ['mv', 'split-api.ts', 'split-impl.ts'], { cwd: rwRepo });
+  const wrapperContent = 'export * from "./split-impl";\n';
+  writeFileSync(splitOrigFile, wrapperContent, 'utf-8');
+  try {
+    const revMoved = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'split-impl.ts' });
+    assert.equal(revMoved.ok, false, 'Rewinding renamed file must refuse when original path is occupied');
+    assert.ok(revMoved.error?.includes('已被其他文件占用'), `Expected occupied original path error, got: ${revMoved.error}`);
+    assert.equal(readFileSync(splitOrigFile, 'utf-8'), wrapperContent, 'New wrapper at original path must remain intact');
+    assert.equal(existsSync(splitMovedFile), true, 'Renamed target file must remain intact');
+
+    const revWrapper = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'split-api.ts' });
+    assert.equal(revWrapper.ok, false, 'Rewinding untracked file at renamed HEAD path must refuse instead of restoring HEAD');
+    assert.ok(revWrapper.error?.includes('Git HEAD'), `Expected untracked+HEAD conflict error, got: ${revWrapper.error}`);
+    assert.equal(readFileSync(splitOrigFile, 'utf-8'), wrapperContent, 'Wrapper content must not be overwritten with HEAD');
+    const splitStatus = execFileSync('git', ['status', '--porcelain=v1', '--', 'split-api.ts', 'split-impl.ts'], { cwd: rwRepo, encoding: 'utf-8' });
+    assert.ok(splitStatus.includes('R  split-api.ts -> split-impl.ts'), `Staged rename must stay intact, got: ${splitStatus}`);
+  } finally {
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: rwRepo, stdio: 'ignore' });
+    rmSync(splitMovedFile, { force: true });
+  }
+
+  // D09: If `.rewind-gc.lock` stays busy when undoRewind marks `consumed: true`, UI must stop offering that Undo
+  // and a second click must cleanly report already-consumed (then flush to disk on next locked write).
+  const undoLockContent = 'export function compute(x: number) {\n  return x + 777;\n}\n';
+  writeFileSync(rwExisting, undoLockContent, 'utf-8');
+  const preLockRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'service.ts' });
+  assert.equal(preLockRw.ok, true, `Setup rewind for D09 failed: ${preLockRw.error}`);
+  assert.ok(preLockRw.undoId);
+  writeFileSync(sidecarLockPath, 'held-by-test', 'utf-8');
+  try {
+    const lockedUndo = await undoRewind({ workspace: rwRepo, undoId: preLockRw.undoId });
+    assert.equal(lockedUndo.ok, true, `Undo with busy final lock must still succeed: ${lockedUndo.error}`);
+    assert.equal(readFileSync(rwExisting, 'utf-8'), undoLockContent);
+    const infoAfterLockedUndo = getRewindInfo('', rwRepo);
+    assert.notEqual(infoAfterLockedUndo.lastUndo?.undoId, preLockRw.undoId, 'Consumed Undo must not reappear after lock timeout');
+    const secondUndo = await undoRewind({ workspace: rwRepo, undoId: preLockRw.undoId });
+    assert.equal(secondUndo.ok, false, 'Duplicate Undo after in-process consumption must be rejected');
+    assert.ok(secondUndo.error?.includes('已撤销过'), `Expected already-consumed error, got: ${secondUndo.error}`);
+  } finally {
+    rmSync(sidecarLockPath, { force: true });
+  }
+  // Next locked write flushes the pending consumed flag to rewind-undo.json on disk
+  const flushRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'service.ts' });
+  assert.equal(flushRw.ok, true, `Follow-up rewind to flush D09 failed: ${flushRw.error}`);
+  const persistedUndoRaw = JSON.parse(readFileSync(join(tempDataDir, 'rewind-undo.json'), 'utf-8')) as {
+    records?: Array<{ undoId: string; consumed?: boolean }>;
+  };
+  const flushedRec = (persistedUndoRaw.records || []).find((r) => r.undoId === preLockRw.undoId);
+  assert.equal(flushedRec?.consumed, true, 'Pending consumed flag must flush to disk on next locked write');
+  execFileSync('git', ['checkout', '--', 'service.ts'], { cwd: rwRepo, stdio: 'ignore' });
+
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }
