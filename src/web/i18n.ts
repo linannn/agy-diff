@@ -115,6 +115,9 @@ const zh = {
   loadingDiff: '加载代码 Diff 中…',
   loadFailed: '加载失败',
   noTextDiff: '无文本差异内容',
+  diffReasonTooLarge: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+  diffReasonFileTooLarge: '文件过大（>512KB），建议直接在外部 IDE 打开查看',
+  diffReasonBinary: '二进制文件，无法文本预览',
   diffOmitted: '还有 {omitted} 行未展开（共 {total} 行）',
   diffLimitReached: '已达侧栏预览上限，还有 {omitted} 行未显示（共 {total} 行）',
   diffSourceTruncated: '部分单次改动文本超过 128 KB 已截断',
@@ -191,9 +194,11 @@ const zh = {
   toastRewindNoteUnavail: '当前独立预览环境无宿主对话，请在 Agy 侧边栏内使用',
   toastRewindBlocked: '回滚未执行: {err}',
   toastRewindOk: '回滚成功',
+  toastRewindPartial: '已回滚 {count} 个文件，跳过 {skipped} 个（{files}）',
   toastRewindErr: '回滚异常: {err}',
   toastUndoFailed: '撤销失败: {err}',
   toastUndoOk: '已撤销回滚并恢复文件',
+  toastUndoPartial: '已撤销回滚，恢复 {count} 个文件，{failed} 个失败（{files}）',
   toastUndoErr: '撤销异常: {err}',
   unknownErr: '未知错误',
   unknownReason: '未知原因',
@@ -320,6 +325,9 @@ const en: Record<MessageKey, string> = {
   loadingDiff: 'Loading diff…',
   loadFailed: 'Load failed',
   noTextDiff: 'No text diff',
+  diffReasonTooLarge: 'File diff exceeds 12 MB — open in an external IDE to inspect',
+  diffReasonFileTooLarge: 'File exceeds 512 KB — open in an external IDE to inspect',
+  diffReasonBinary: 'Binary file — text preview unavailable',
   diffOmitted: '{omitted} more lines ({total} total)',
   diffLimitReached: 'Preview limit reached — {omitted} more lines ({total} total)',
   diffSourceTruncated: 'Part of the edit text exceeded 128 KB and was truncated',
@@ -396,9 +404,11 @@ const en: Record<MessageKey, string> = {
   toastRewindNoteUnavail: 'No active Agy conversation in standalone preview mode',
   toastRewindBlocked: 'Rewind skipped: {err}',
   toastRewindOk: 'Rewind complete',
+  toastRewindPartial: 'Rewound {count} file(s), skipped {skipped} ({files})',
   toastRewindErr: 'Rewind error: {err}',
   toastUndoFailed: 'Undo failed: {err}',
   toastUndoOk: 'Rewind undone — files restored',
+  toastUndoPartial: 'Partially undone — restored {count} file(s), {failed} failed ({files})',
   toastUndoErr: 'Undo error: {err}',
   unknownErr: 'Unknown error',
   unknownReason: 'Unknown reason',
@@ -434,7 +444,7 @@ export function createTranslator(lang: ResolvedUiLang = 'en') {
     let str = dict[key] ?? MESSAGES.en[key] ?? key;
     if (vars) {
       for (const [k, v] of Object.entries(vars)) {
-        str = str.replaceAll(`{${k}}`, String(v ?? ''));
+        str = str.replaceAll(`{${k}}`, () => String(v ?? ''));
       }
     }
     return str;

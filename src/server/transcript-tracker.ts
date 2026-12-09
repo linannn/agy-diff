@@ -17,7 +17,7 @@ import { extractAstSymbols } from './ast-parser.ts';
 import { highlightHunks } from './highlighter.ts';
 import { annotateHunksWithSymbols } from './hunk-annotator.ts';
 import { canonicalizePath, resolvePathInsideRoot } from './path-safety.ts';
-import { loadAgentEditsState } from './prefs-store.ts';
+import { loadAgentEditsState, resolveDataDir } from './prefs-store.ts';
 import { discoverSessionAppDataDirs } from './runtime-utils.ts';
 import { isDirectMemberOfRoot } from './worktree-discovery.ts';
 
@@ -142,7 +142,7 @@ export function invalidateTranscriptCache(conversationId = ''): void {
 }
 
 function findAppDataDirs(): string[] {
-  return discoverSessionAppDataDirs().filter((dir) => existsSync(join(dir, 'brain')));
+  return discoverSessionAppDataDirs([resolveDataDir()]).filter((dir) => existsSync(join(dir, 'brain')));
 }
 
 function locateTranscriptFile(conversationId: string): string | null {
@@ -224,16 +224,17 @@ function parseMaybeJsonValue(val: unknown): unknown {
 }
 
 function expandHomePath(p: string): string {
-  const s = String(p || '').trim();
-  if (!s) return '';
+  const s = String(p || '');
+  if (!s.trim()) return '';
   if (s === '~') return homedir();
   if (s.startsWith('~/') || s.startsWith('~\\')) return join(homedir(), s.slice(2));
   return s;
 }
 
 function normalizeRelPosix(p: string): string {
-  return String(p || '')
-    .trim()
+  const raw = String(p || '');
+  if (!raw.trim()) return '';
+  return raw
     .replace(/\\/g, '/')
     .replace(/^(?:\.\/)+/, '')
     .replace(/\/+$/, '');
@@ -892,7 +893,7 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
       if (name === 'edit_file' || name === 'replace_file_content') {
         const rawPathArg = args.Path || args.path || args.TargetFile;
         const protoJsonEncoded = isJsonStringEncoded(rawPathArg);
-        const rawPath = String(unquoteArg(rawPathArg) || '').trim();
+        const rawPath = String(unquoteArg(rawPathArg) ?? '');
         const rawTarget = readTextArg(args.Target ?? args.TargetContent, protoJsonEncoded);
         const rawReplacement = readTextArg(args.Replacement ?? args.ReplacementContent, protoJsonEncoded);
         const target = rawTarget.slice(0, MAX_OP_TEXT_LEN);
@@ -900,7 +901,7 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
         const rawStart = Number(unquoteArg(args.StartLine));
         const startLineHint = Number.isFinite(rawStart) && rawStart > 0 ? Math.floor(rawStart) : null;
         const replaceAll = unquoteArg(args.AllowMultiple) === true;
-        if (rawPath && isAbsolute(rawPath)) {
+        if (rawPath.trim() && isAbsolute(rawPath)) {
           const absPath = canonicalizePath(rawPath);
           const op: TranscriptEditOp = {
             callId,
@@ -922,10 +923,10 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
           parserState.pendingEditOps.push(op);
         }
       } else if (name === 'multi_replace_file_content') {
-        const rawPath = String(unquoteArg(args.TargetFile || args.Path || args.path) || '').trim();
+        const rawPath = String(unquoteArg(args.TargetFile || args.Path || args.path) ?? '');
         const parsedChunks = parseMaybeJsonValue(args.ReplacementChunks);
         const chunks = Array.isArray(parsedChunks) ? parsedChunks : [];
-        if (rawPath && isAbsolute(rawPath) && chunks.length > 0) {
+        if (rawPath.trim() && isAbsolute(rawPath) && chunks.length > 0) {
           const absPath = canonicalizePath(rawPath);
           for (const rawChunk of chunks) {
             if (!rawChunk || typeof rawChunk !== 'object') continue;
@@ -958,14 +959,14 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
       } else if (name === 'write_file' || name === 'write_to_file') {
         const rawPathArg = args.Path || args.path || args.TargetFile;
         const protoJsonEncoded = isJsonStringEncoded(rawPathArg);
-        const rawPath = String(unquoteArg(rawPathArg) || '').trim();
+        const rawPath = String(unquoteArg(rawPathArg) ?? '');
         const rawContent = unquoteArg(args.EmptyFile) === true
           ? ''
           : readTextArg(args.Content ?? args.CodeContent, protoJsonEncoded);
         const content = rawContent.slice(0, MAX_OP_TEXT_LEN);
         const overwrite = unquoteArg(args.Overwrite) === true;
         const append = unquoteArg(args.Append) === true;
-        if (rawPath && isAbsolute(rawPath)) {
+        if (rawPath.trim() && isAbsolute(rawPath)) {
           const absPath = canonicalizePath(rawPath);
           const op: TranscriptWriteOp = {
             callId,
@@ -1007,7 +1008,8 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
           const batchFilesByKey = new Map<string, PendingApplyEditsFile>();
           for (const rawEntry of aeCall.edits) {
             if (!isPlainObject(rawEntry)) continue;
-            const rawPathOrig = String(unquoteArg(rawEntry.path || rawEntry.Path || rawEntry.file_path) || '').trim();
+            const rawPathOrig = String(unquoteArg(rawEntry.path || rawEntry.Path || rawEntry.file_path) ?? '');
+            if (!rawPathOrig.trim()) continue;
             const expandedPath = expandHomePath(rawPathOrig);
             if (!expandedPath || expandedPath.includes('\0')) continue;
             const isExplicitAbs = isAbsolute(expandedPath);
@@ -1229,7 +1231,7 @@ function processTranscriptLine(line: string, parserState: TranscriptParserState)
     // 1. Check explicit success patterns BEFORE error patterns (never treat explicit error steps as success)
     const editOk = !explicitErrFlag ? EDIT_OK_RE.exec(content) : null;
     if (editOk) {
-      const matchedPath = editOk[1].trim();
+      const matchedPath = editOk[1];
       const lineNum = Number(editOk[2]);
       const { targets, usedFifo } = matchPendingGroup(matchedPath, {
         allowFifo: canUsePathlessFifo,

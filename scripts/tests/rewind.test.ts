@@ -414,5 +414,233 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal(readFileSync(unbornFile, 'utf-8'), 'export const first = 1;\n');
   assert.equal(execFileSync('git', ['show', ':first.ts'], { cwd: unbornRepo, encoding: 'utf-8' }), 'export const first = 1;\n');
 
+  // v2.2.3 D01: Merge-conflict (`UU`) file must be rejected instead of clearing unmerged index stages
+  const conflictRepo = join(tempRoot, 'conflict-rewind-repo');
+  initGitRepo(conflictRepo);
+  const conflictFile = join(conflictRepo, 'merge.txt');
+  writeFileSync(conflictFile, 'base\n', 'utf-8');
+  execFileSync('git', ['add', 'merge.txt'], { cwd: conflictRepo });
+  execFileSync('git', ['commit', '-m', 'base'], { cwd: conflictRepo, stdio: 'ignore' });
+  execFileSync('git', ['checkout', '-b', 'side'], { cwd: conflictRepo, stdio: 'ignore' });
+  writeFileSync(conflictFile, 'theirs\n', 'utf-8');
+  execFileSync('git', ['commit', '-am', 'theirs'], { cwd: conflictRepo, stdio: 'ignore' });
+  execFileSync('git', ['checkout', 'main'], { cwd: conflictRepo, stdio: 'ignore' });
+  writeFileSync(conflictFile, 'ours\n', 'utf-8');
+  execFileSync('git', ['commit', '-am', 'ours'], { cwd: conflictRepo, stdio: 'ignore' });
+  try {
+    execFileSync('git', ['merge', 'side'], { cwd: conflictRepo, stdio: 'ignore' });
+  } catch {
+    // Expected merge conflict
+  }
+  const preStages = execFileSync('git', ['ls-files', '-u', '--', 'merge.txt'], { cwd: conflictRepo, encoding: 'utf-8' }).trim().split('\n').filter(Boolean);
+  assert.equal(preStages.length, 3, 'Expected 3 unmerged conflict stages');
+  const conflictRw = await rewindChanges({ workspace: conflictRepo, scope: 'git', relPath: 'merge.txt' });
+  assert.equal(conflictRw.ok, false, 'Rewinding an unmerged conflict file must be rejected');
+  assert.match(conflictRw.error || '', /合并冲突|冲突/);
+  const postStages = execFileSync('git', ['ls-files', '-u', '--', 'merge.txt'], { cwd: conflictRepo, encoding: 'utf-8' }).trim().split('\n').filter(Boolean);
+  assert.equal(postStages.length, 3, 'Rejected conflict rewind must preserve all 3 unmerged stages');
+
+  // v2.2.3 D02: Unresolved (cancelled/aborted) native edit_file must NOT run reverse-patch
+  const d02UnresConv = 'b1111111-2222-4333-8444-555555555555';
+  const d02UnresLogs = join(tempAppData, 'brain', d02UnresConv, '.system_generated', 'logs');
+  mkdirSync(d02UnresLogs, { recursive: true });
+  const unresFile = join(rwRepo, 'unresolved-native.ts');
+  writeFileSync(unresFile, 'export const mode = "REAL_VALUE";\n', 'utf-8');
+  writeFileSync(
+    join(d02UnresLogs, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Cancelled edit' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            id: 'unres-1',
+            name: 'edit_file',
+            args: { Path: canonicalizePath(unresFile), Target: 'export const mode = "NEVER_WRITTEN";', Replacement: 'export const mode = "REAL_VALUE";' },
+          },
+        ],
+      }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateRewindCaches();
+  const unresRw = await rewindChanges({ workspace: rwRepo, scope: 'turn', conversationId: d02UnresConv, turnNumber: 1, relPath: 'unresolved-native.ts' });
+  assert.equal(unresRw.ok, false, 'Unconfirmed native edit_file without snapshot must refuse reverse-patch');
+  assert.equal(readFileSync(unresFile, 'utf-8'), 'export const mode = "REAL_VALUE";\n');
+
+  // v2.2.3 D03: When first op has NO callId (skipped >2MB) and second op has callId or later step ts, never accept second checkpoint
+  const d03Conv = 'c1111111-2222-4333-8444-555555555555';
+  const d03Logs = join(tempAppData, 'brain', d03Conv, '.system_generated', 'logs');
+  mkdirSync(d03Logs, { recursive: true });
+  const d03File = join(rwRepo, 'd03-nocallid.ts');
+  const d03BaseTs = Date.now();
+  writeFileSync(d03File, 'intermediate\n', 'utf-8');
+  execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+    cwd: tempRoot,
+    input: JSON.stringify({
+      hookEventName: 'PreToolUse',
+      conversationId: d03Conv,
+      workspacePaths: [rwRepo],
+      toolCall: { id: 'd03-second-call', name: 'write_file', args: { Path: d03File } },
+    }),
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    encoding: 'utf-8',
+  });
+  writeFileSync(d03File, 'final\n', 'utf-8');
+  writeFileSync(
+    join(d03Logs, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(d03BaseTs - 500).toISOString(), content: 'Two writes without first id' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(d03BaseTs - 200).toISOString(),
+        tool_calls: [
+          { name: 'write_file', args: { Path: canonicalizePath(d03File), Content: 'intermediate\n', Overwrite: true } },
+          { id: 'd03-second-call', name: 'write_file', args: { Path: canonicalizePath(d03File), Content: 'final\n', Overwrite: true } },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', content: `Wrote ${canonicalizePath(d03File)}` }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'd03-second-call', content: `Wrote ${canonicalizePath(d03File)}` }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateRewindCaches();
+  const d03Info = getRewindInfo(d03Conv, rwRepo);
+  assert.equal(d03Info.turnSnapshots[1]?.hasExactSnapshot, false, 'Must exclude later callId snapshot even when first op has no callId');
+  assert.equal(d03Info.turnSnapshots[1]?.snapshotFiles, 0);
+
+  // v2.2.3 D04 (POSIX): Trailing space in filename must not collide with trimmed sibling in Hook or transcript
+  if (process.platform !== 'win32') {
+    const spaceRepo = join(tempRoot, 'trailing-space-repo');
+    initGitRepo(spaceRepo);
+    const plainNote = join(spaceRepo, 'note.txt');
+    const spacedNote = join(spaceRepo, 'note.txt ');
+    writeFileSync(plainNote, 'PLAIN-CONTENT\n', 'utf-8');
+    writeFileSync(spacedNote, 'SPACED-BEFORE\n', 'utf-8');
+    const spConv = 'd1111111-2222-4333-8444-555555555555';
+    const spLogs = join(tempAppData, 'brain', spConv, '.system_generated', 'logs');
+    mkdirSync(spLogs, { recursive: true });
+    execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+      cwd: tempRoot,
+      input: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: spConv,
+        workspacePaths: [spaceRepo],
+        toolCall: { id: 'sp-1', name: 'write_file', args: { Path: spacedNote } },
+      }),
+      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+      encoding: 'utf-8',
+    });
+    writeFileSync(spacedNote, 'SPACED-AFTER\n', 'utf-8');
+    writeFileSync(
+      join(spLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Edit trailing-space file' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'sp-1', name: 'write_file', args: { Path: spacedNote, Content: 'SPACED-AFTER\n', Overwrite: true } }],
+        }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'sp-1', content: `Wrote ${spacedNote}` }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    invalidateRewindCaches();
+    const spRw = await rewindChanges({ workspace: spaceRepo, scope: 'turn', conversationId: spConv, turnNumber: 1, relPath: 'note.txt ' });
+    assert.equal(spRw.ok, true, `Trailing-space file rewind failed: ${spRw.error}`);
+    assert.equal(readFileSync(spacedNote, 'utf-8'), 'SPACED-BEFORE\n');
+    assert.equal(readFileSync(plainNote, 'utf-8'), 'PLAIN-CONTENT\n', 'Sibling note.txt must remain completely untouched');
+  }
+
+  // v2.2.3 D05 & D08 (POSIX): Git HEAD restore preserves restrictive 0600/0700 perms; Turn restore preserves 0755 on deleted script
+  if (process.platform !== 'win32') {
+    const permRepo = join(tempRoot, 'perm-rewind-repo');
+    initGitRepo(permRepo);
+    const secretFile = join(permRepo, 'secret.env');
+    const privScript = join(permRepo, 'run.sh');
+    writeFileSync(secretFile, 'TOKEN=old\n', 'utf-8');
+    writeFileSync(privScript, '#!/bin/sh\necho old\n', 'utf-8');
+    chmodSync(privScript, 0o755);
+    execFileSync('git', ['add', '.'], { cwd: permRepo });
+    execFileSync('git', ['commit', '-m', 'init perms'], { cwd: permRepo, stdio: 'ignore' });
+    chmodSync(secretFile, 0o600);
+    chmodSync(privScript, 0o700);
+    writeFileSync(secretFile, 'TOKEN=new\n', 'utf-8');
+    writeFileSync(privScript, '#!/bin/sh\necho new\n', 'utf-8');
+    const secRw = await rewindChanges({ workspace: permRepo, scope: 'git', relPath: 'secret.env' });
+    assert.equal(secRw.ok, true, `0600 file rewind failed: ${secRw.error}`);
+    assert.equal(statSync(secretFile).mode & 0o777, 0o600, 'Git HEAD restore must NOT widen 0600 to 0644');
+    const scrRw = await rewindChanges({ workspace: permRepo, scope: 'git', relPath: 'run.sh' });
+    assert.equal(scrRw.ok, true, `0700 script rewind failed: ${scrRw.error}`);
+    assert.equal(statSync(privScript).mode & 0o777, 0o700, 'Git HEAD restore must NOT widen 0700 to 0755');
+
+    // D08: Deleted 0755 script restored via Turn snapshot keeps 0755
+    const delScript = join(permRepo, 'deploy.sh');
+    writeFileSync(delScript, '#!/bin/sh\necho v1\n', 'utf-8');
+    chmodSync(delScript, 0o755);
+    const delConv = 'e2222222-3333-4444-8555-666666666666';
+    const delLogs = join(tempAppData, 'brain', delConv, '.system_generated', 'logs');
+    mkdirSync(delLogs, { recursive: true });
+    execFileSync('node', [join(REPO_ROOT, 'hooks', 'track-agent-edits.mjs')], {
+      cwd: tempRoot,
+      input: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: delConv,
+        workspacePaths: [permRepo],
+        toolCall: { id: 'del-sh-1', name: 'write_file', args: { Path: delScript } },
+      }),
+      env: { ...process.env, PLUGIN_DATA: tempDataDir },
+      encoding: 'utf-8',
+    });
+    rmSync(delScript);
+    writeFileSync(
+      join(delLogs, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Edit then delete script' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [{ id: 'del-sh-1', name: 'write_file', args: { Path: canonicalizePath(delScript), Content: '#!/bin/sh\necho v2\n', Overwrite: true } }],
+        }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'del-sh-1', content: `Wrote ${canonicalizePath(delScript)}` }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    invalidateRewindCaches();
+    const delScrRw = await rewindChanges({ workspace: permRepo, scope: 'turn', conversationId: delConv, turnNumber: 1, relPath: 'deploy.sh' });
+    assert.equal(delScrRw.ok, true, `Deleted script turn rewind failed: ${delScrRw.error}`);
+    assert.equal(statSync(delScript).mode & 0o777, 0o755, 'Turn snapshot restore of deleted script must preserve 0755');
+  }
+
+  // v2.2.3 D09: Case-only rename must fail cleanly with git mv hint instead of misleading symlink error
+  const caseRepo = join(tempRoot, 'case-rename-repo');
+  initGitRepo(caseRepo);
+  writeFileSync(join(caseRepo, 'CaseFile.txt'), 'hello case\n', 'utf-8');
+  execFileSync('git', ['add', 'CaseFile.txt'], { cwd: caseRepo });
+  execFileSync('git', ['commit', '-m', 'init case'], { cwd: caseRepo, stdio: 'ignore' });
+  execFileSync('git', ['mv', 'CaseFile.txt', 'CaseFile.tmp'], { cwd: caseRepo });
+  execFileSync('git', ['mv', 'CaseFile.tmp', 'casefile.txt'], { cwd: caseRepo });
+  const caseRw = await rewindChanges({ workspace: caseRepo, scope: 'git', relPath: 'casefile.txt' });
+  assert.equal(caseRw.ok, false, 'Case-only rename rewind must be rejected cleanly');
+  assert.match(caseRw.error || '', /大小写|git mv/);
+  assert.equal(readFileSync(join(caseRepo, 'casefile.txt'), 'utf-8'), 'hello case\n', 'Case-only rename file must not be deleted');
+
+  // v2.2.3 D10: Staged-then-deleted new file (`AD`) can be reverted (unstaged) and undone cleanly
+  const adRepo = join(tempRoot, 'ad-rewind-repo');
+  initGitRepo(adRepo);
+  writeFileSync(join(adRepo, 'base.txt'), 'base\n', 'utf-8');
+  execFileSync('git', ['add', 'base.txt'], { cwd: adRepo });
+  execFileSync('git', ['commit', '-m', 'init ad'], { cwd: adRepo, stdio: 'ignore' });
+  const adFile = join(adRepo, 'staged-gone.ts');
+  writeFileSync(adFile, 'export const gone = 1;\n', 'utf-8');
+  execFileSync('git', ['add', 'staged-gone.ts'], { cwd: adRepo });
+  rmSync(adFile);
+  const adRw = await rewindChanges({ workspace: adRepo, scope: 'git', relPath: 'staged-gone.ts' });
+  assert.equal(adRw.ok, true, `AD file rewind failed: ${adRw.error}`);
+  assert.equal(execFileSync('git', ['status', '--porcelain', '--', 'staged-gone.ts'], { cwd: adRepo, encoding: 'utf-8' }).trim(), '');
+  assert.ok(adRw.undoId);
+  const adUndo = await undoRewind({ workspace: adRepo, undoId: adRw.undoId });
+  assert.equal(adUndo.ok, true, `AD file undo failed: ${adUndo.error}`);
+  assert.equal(existsSync(adFile), false, 'AD undo must keep working tree file absent while restoring staged blob');
+  assert.equal(execFileSync('git', ['show', ':staged-gone.ts'], { cwd: adRepo, encoding: 'utf-8' }), 'export const gone = 1;\n');
+
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }

@@ -105,6 +105,8 @@ export interface DiffHunk {
   lines: DiffLine[];
 }
 
+export type DiffReasonCode = 'diffTooLarge' | 'fileTooLarge' | 'binaryFile';
+
 export interface FileDiffPayload {
   ok?: boolean;
   error?: string;
@@ -116,6 +118,7 @@ export interface FileDiffPayload {
   totalLines?: number;
   shownLines?: number;
   reason?: string;
+  reasonCode?: DiffReasonCode;
   loading?: boolean;
   loadingFull?: boolean;
 }

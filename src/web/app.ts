@@ -314,6 +314,7 @@ import {
         omittedLines: res.omittedLines || 0,
         totalLines: res.totalLines || 0,
         reason: res.reason || '',
+        ...(res.reasonCode ? { reasonCode: res.reasonCode } : {}),
       });
     } catch (err) {
       if (state.workspace !== reqWorkspace || reqGen !== runtime.cacheGen || fileDiffSeqByKey.get(key) !== reqSeq) return;
@@ -382,7 +383,8 @@ import {
     }
     state.collapsedByUser.delete(key);
     state.expandedByUser.add(key);
-    if (!getCachedDiff(scope, f)) {
+    const cached = getCachedDiff(scope, f);
+    if (!cached || (cached.error && !cached.hunks?.length)) {
       await fetchSingleFileDiff(scope, f.path, { full: false, oldPath: f.oldPath || '' });
     } else {
       renderFiles();
@@ -501,6 +503,13 @@ import {
           if (state.toast?.tone === 'warn') {
             clearTimeout(runtime.toastTimer);
             state.toast = null;
+          }
+        }
+      } else if (force) {
+        for (const [k, v] of state.fileDiffCache.entries()) {
+          if (v.error && !v.hunks?.length) {
+            state.fileDiffCache.delete(k);
+            queuedOrFetchingDiffKeys.delete(k);
           }
         }
       }
@@ -799,14 +808,21 @@ import {
         ...(res.restoredFiles || []).map((f) => f.path),
         ...(res.deletedFiles || []).map((f) => f.path),
       ];
-      const skippedHint = res.skippedFiles?.length
-        ? `${t('skippedPrefix')}${res.skippedFiles.map((s) => `${s.path} (${s.reason})`).slice(0, 2).join('; ')}`
-        : '';
+      const skippedFiles = res.skippedFiles || [];
+      const skippedSummary = skippedFiles.slice(0, 2).map((s) => `${s.path} (${s.reason})`).join('; ');
+      const skippedHint = skippedFiles.length ? `${t('skippedPrefix')}${skippedSummary}` : '';
+      const rewindText = skippedFiles.length > 0
+        ? t('toastRewindPartial', {
+            count: affectedPaths.length,
+            skipped: skippedFiles.length,
+            files: skippedSummary,
+          })
+        : (activeLang() === 'zh' ? (res.summary || t('toastRewindOk')) : `${t('toastRewindOk')} (${affectedPaths.length})`);
       const undoId = res.undoId;
       showToast(
         {
           ok: true,
-          text: activeLang() === 'zh' ? (res.summary || t('toastRewindOk')) : `${t('toastRewindOk')} (${affectedPaths.length})`,
+          text: rewindText,
           cmd: `${affectedPaths.slice(0, 4).join(', ')}${skippedHint}`,
           actions: [
             ...(undoId ? [{
@@ -850,7 +866,17 @@ import {
         render();
         return;
       }
-      showToast({ ok: true, text: activeLang() === 'zh' ? (res.summary || t('toastUndoOk')) : t('toastUndoOk'), cmd: '' }, { autoHideMs: 4500 });
+      const undoRestoredCount = (res.restoredFiles || []).length + (res.deletedFiles || []).length;
+      const failedFiles = res.failedFiles || [];
+      const failedSummary = failedFiles.slice(0, 2).map((f) => `${f.path} (${f.reason})`).join('; ');
+      const undoText = failedFiles.length > 0
+        ? t('toastUndoPartial', {
+            count: undoRestoredCount,
+            failed: failedFiles.length,
+            files: failedSummary,
+          })
+        : (activeLang() === 'zh' ? (res.summary || t('toastUndoOk')) : t('toastUndoOk'));
+      showToast({ ok: true, text: undoText, cmd: '' }, { autoHideMs: failedFiles.length > 0 ? 9000 : 4500 });
       runtime.cacheGen++;
       state.fileDiffCache.clear();
       queuedOrFetchingDiffKeys.clear();

@@ -865,6 +865,7 @@ export async function getSingleFileDiff(
         truncated: true,
         omittedLines: 0,
         reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+        reasonCode: 'diffTooLarge',
       };
     }
     if (isUnbornHeadError(diffRes)) {
@@ -879,6 +880,7 @@ export async function getSingleFileDiff(
             truncated: true,
             omittedLines: 0,
             reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+            reasonCode: 'diffTooLarge',
           };
         }
         diffRes = await runGit(repoRoot, [...diffArgs, '--', ...pathspecs]);
@@ -895,6 +897,7 @@ export async function getSingleFileDiff(
         truncated: true,
         omittedLines: 0,
         reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+        reasonCode: 'diffTooLarge',
       };
     }
     return { ok: false, error: diffRes.stderr.trim() || 'git diff 执行失败' };
@@ -920,6 +923,7 @@ export async function getSingleFileDiff(
             truncated: true,
             omittedLines: 0,
             reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
+            reasonCode: 'diffTooLarge',
           };
         }
         return { ok: false, error: cachedRes.stderr.trim() || 'git diff --cached 执行失败' };
@@ -936,11 +940,11 @@ export async function getSingleFileDiff(
           return { ok: false, error: '目标不是普通文件' };
         }
         if (lst.size > 512 * 1024) {
-          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '文件过大（>512KB），建议直接在外部 IDE 打开查看' };
+          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '文件过大（>512KB），建议直接在外部 IDE 打开查看', reasonCode: 'fileTooLarge' };
         }
         const content = readFileSync(absPath, 'utf-8');
         if (content.includes('\0')) {
-          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '二进制文件，无法文本预览' };
+          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '二进制文件，无法文本预览', reasonCode: 'binaryFile' };
         }
         const allLines = splitTextLines(content);
         hunks = allLines.length > 0

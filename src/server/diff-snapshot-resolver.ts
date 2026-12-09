@@ -6,6 +6,7 @@ import { isGeneratedPath, parseStatusMapZ } from './diff-engine.ts';
 import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.ts';
 import { loadAgentEditsState } from './prefs-store.ts';
 import {
+  computeFirstOpEndMs,
   computeTurnWindow,
   findEarliestCheckpointForTurn,
   isGitInternalPath,
@@ -257,6 +258,204 @@ async function readHeadCandidatesBuffer(gitRoot: string, relCandidates: string[]
   return { status: 'missing' };
 }
 
+type StagedReadResult =
+  | { status: 'found'; buf: Buffer; matchedRel: string }
+  | { status: 'absent' }
+  | { status: 'unsupported' }
+  | { status: 'error'; error: string };
+
+async function readStagedIndexBuffer(gitRoot: string, gitRel: string): Promise<StagedReadResult> {
+  if (!gitRoot || !gitRel) return { status: 'unsupported' };
+  let blobOid = '';
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['--no-optional-locks', '--literal-pathspecs', 'ls-files', '--stage', '-z', '--', gitRel],
+      { cwd: gitRoot, encoding: 'utf-8', maxBuffer: 256 * 1024, timeout: 3000 },
+    );
+    const records = stdout.split('\0').filter(Boolean);
+    const matched: Array<{ mode: string; oid: string; stage: string }> = [];
+    for (const rec of records) {
+      const m = /^(\d{6}) ([0-9a-f]{40,64}) (\d+)\t([\s\S]*)$/.exec(rec);
+      if (m && m[4] === gitRel) {
+        matched.push({ mode: m[1], oid: m[2], stage: m[3] });
+      }
+    }
+    if (matched.length === 0) {
+      return { status: 'absent' };
+    }
+    if (matched.length !== 1 || matched[0].stage !== '0') {
+      return { status: 'unsupported' };
+    }
+    if (matched[0].mode === '120000' || matched[0].mode === '160000') {
+      return { status: 'unsupported' };
+    }
+    blobOid = matched[0].oid;
+  } catch (err: unknown) {
+    const e = err as { stderr?: string; message?: string };
+    return { status: 'error', error: `读取 Git 暂存区状态失败: ${String(e?.stderr || e?.message || '未知错误').trim().slice(0, 140)}` };
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['--literal-pathspecs', 'cat-file', 'blob', blobOid],
+      {
+        cwd: gitRoot,
+        encoding: 'buffer',
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: 5000,
+      },
+    );
+    return { status: 'found', buf: stdout, matchedRel: gitRel };
+  } catch (err: unknown) {
+    const e = err as { code?: string | number; killed?: boolean; stderr?: Buffer | string; message?: string };
+    const msg = String(e?.message || '');
+    if (e?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || e?.code === 'ERR_CHILD_PROCESS_STDOUT_MAXBUFFER' || /maxBuffer/i.test(msg)) {
+      return { status: 'error', error: `Git 暂存区版本超过 10 MB 对比上限: ${gitRel}` };
+    }
+    if (e?.killed || e?.code === 'ETIMEDOUT') {
+      return { status: 'error', error: `读取 Git 暂存区内容超时: ${gitRel}` };
+    }
+    const stderr = Buffer.isBuffer(e?.stderr) ? e.stderr.toString('utf-8') : String(e?.stderr || e?.message || '');
+    return { status: 'error', error: `读取 Git 暂存区内容失败: ${stderr.trim().slice(0, 140) || '未知错误'}` };
+  }
+}
+
+type GitBaselineResult =
+  | { kind: 'error'; error: string }
+  | { kind: 'missing' }
+  | { kind: 'diff'; snapshot: ResolvedFileSnapshot }
+  | { kind: 'clean'; snapshot: ResolvedFileSnapshot };
+
+async function resolveGitBaseline({
+  gitRoot,
+  baseRoot,
+  safeRel,
+  absPath,
+  headCandidates,
+  disk,
+  normScope,
+}: {
+  gitRoot: string;
+  baseRoot: string;
+  safeRel: string;
+  absPath: string;
+  headCandidates: string[];
+  disk: { existed: boolean; buf: Buffer };
+  normScope: string;
+}): Promise<GitBaselineResult> {
+  const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
+  if (headRes.status === 'error') {
+    return { kind: 'error', error: headRes.error };
+  }
+  const beforeExisted = headRes.status === 'found';
+  const beforeBuf = headRes.status === 'found' ? headRes.buf : Buffer.alloc(0);
+  const beforeRelPath = headRes.status === 'found' ? headRes.matchedRel : safeRel;
+  const worktreeMatchesHead = beforeExisted === disk.existed
+    && (!beforeExisted || beforeBuf.equals(disk.buf));
+
+  if (!worktreeMatchesHead) {
+    return {
+      kind: 'diff',
+      snapshot: {
+        ok: true,
+        repoRoot: baseRoot,
+        relPath: safeRel,
+        beforeRelPath,
+        absPath,
+        beforeExisted,
+        beforeBuf,
+        afterExisted: disk.existed,
+        afterBuf: disk.buf,
+        canUseLiveRightFile: disk.existed,
+        scope: normScope,
+        turnNumber: null,
+        leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
+        rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
+        source: 'git-head',
+      },
+    };
+  }
+
+  // Working-tree matches HEAD (`MM` net-zero, `AD` staged-then-deleted, or clean file): check staged index
+  if (gitRoot) {
+    const stagedRes = await readStagedIndexBuffer(gitRoot, safeRel);
+    if (stagedRes.status === 'error') {
+      return { kind: 'error', error: stagedRes.error };
+    }
+    if (stagedRes.status === 'found' && (!beforeExisted || !beforeBuf.equals(stagedRes.buf))) {
+      return {
+        kind: 'diff',
+        snapshot: {
+          ok: true,
+          repoRoot: baseRoot,
+          relPath: safeRel,
+          beforeRelPath,
+          absPath,
+          beforeExisted,
+          beforeBuf,
+          afterExisted: true,
+          afterBuf: stagedRes.buf,
+          canUseLiveRightFile: false,
+          scope: normScope,
+          turnNumber: null,
+          leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
+          rightTag: 'STAGED',
+          source: 'git-staged',
+        },
+      };
+    }
+    if (stagedRes.status === 'absent' && beforeExisted && disk.existed) {
+      return {
+        kind: 'diff',
+        snapshot: {
+          ok: true,
+          repoRoot: baseRoot,
+          relPath: safeRel,
+          beforeRelPath,
+          absPath,
+          beforeExisted,
+          beforeBuf,
+          afterExisted: false,
+          afterBuf: Buffer.alloc(0),
+          canUseLiveRightFile: false,
+          scope: normScope,
+          turnNumber: null,
+          leftTag: 'HEAD',
+          rightTag: 'STAGED-DELETED',
+          source: 'git-staged',
+        },
+      };
+    }
+  }
+
+  if (!disk.existed && !beforeExisted) {
+    return { kind: 'missing' };
+  }
+
+  return {
+    kind: 'clean',
+    snapshot: {
+      ok: true,
+      repoRoot: baseRoot,
+      relPath: safeRel,
+      beforeRelPath,
+      absPath,
+      beforeExisted,
+      beforeBuf,
+      afterExisted: disk.existed,
+      afterBuf: disk.buf,
+      canUseLiveRightFile: disk.existed,
+      scope: normScope,
+      turnNumber: null,
+      leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
+      rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
+      source: 'git-head',
+    },
+  };
+}
+
 function readCheckpointState(ckpt: RewindCheckpointEntry | null | undefined): { existed: boolean; buf: Buffer } | null {
   if (!ckpt) return null;
   if (!ckpt.existed) return { existed: false, buf: Buffer.alloc(0) };
@@ -384,6 +583,7 @@ export async function resolveScopedFileBeforeAfter({
             canonAbs: absPath,
             firstCallId: fileOps[0]?.callId || '',
             callIds: new Set(fileOps.map((o) => o.callId).filter(Boolean)),
+            firstOpEndMs: computeFirstOpEndMs(fileOps),
             window: computeTurnWindow(scopedTurns, turnIdx),
           });
           const beforeState = readCheckpointState(beforeCkpt);
@@ -396,6 +596,7 @@ export async function resolveScopedFileBeforeAfter({
               canonAbs: absPath,
               firstCallId: nextOps[0]?.callId || '',
               callIds: new Set(nextOps.map((o) => o.callId).filter(Boolean)),
+              firstOpEndMs: computeFirstOpEndMs(nextOps),
               window: computeTurnWindow(scopedTurns, laterTurnIdx),
             });
             nextState = readCheckpointState(nextCkpt);
@@ -561,10 +762,67 @@ export async function resolveScopedFileBeforeAfter({
     return { ok: false, error: '当前轮次无此文件的修改记录' };
   }
 
-  // 2. Session-scoped before/after: earliest PreToolUse snapshot in conversation -> HEAD -> reverse-patch
+  // 2. Session-scoped before/after (aligned with sidebar & README):
+  //    Uncommitted Git changes compare against HEAD (or staged index); committed or non-Git files
+  //    fall back to a provable earliest PreToolUse snapshot or reverse-patch from transcript ops.
+  let cachedGitBase: GitBaselineResult | null = null;
   if (normScope === 'session' && conversationId) {
+    if (gitRoot) {
+      cachedGitBase = await resolveGitBaseline({
+        gitRoot,
+        baseRoot,
+        safeRel,
+        absPath,
+        headCandidates,
+        disk,
+        normScope,
+      });
+      if (cachedGitBase.kind === 'error') {
+        return { ok: false, error: cachedGitBase.error };
+      }
+      if (cachedGitBase.kind === 'diff') {
+        return cachedGitBase.snapshot;
+      }
+    }
+
+    const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
+    const scopedTurns = (parsed.turns || [])
+      .map((t) => ({
+        ...t,
+        ops: t.ops.filter((op) => isDirectMemberOfRoot(baseRoot, op.absPath)),
+      }))
+      .filter((t) => t.ops.length > 0);
+
+    const allOps: TranscriptOp[] = [];
+    let firstTurnIdx = -1;
+    let firstTurnFileOps: TranscriptOp[] = [];
+    for (let i = 0; i < scopedTurns.length; i++) {
+      const fOps = scopedTurns[i].ops.filter((op) => op.absPath === absPath);
+      if (fOps.length > 0) {
+        if (firstTurnIdx < 0) {
+          firstTurnIdx = i;
+          firstTurnFileOps = fOps;
+        }
+        allOps.push(...fOps);
+      }
+    }
+
     const { entries } = loadRewindIndex();
-    const earliest = entries.find((e) => e.conversationId === conversationId && e.canonAbs === absPath);
+    const convEntries = entries.filter((e) => e.conversationId === conversationId && e.canonAbs === absPath);
+    let earliest: RewindCheckpointEntry | null = null;
+    if (firstTurnIdx >= 0 && firstTurnFileOps.length > 0) {
+      earliest = findEarliestCheckpointForTurn(convEntries, {
+        conversationId,
+        canonAbs: absPath,
+        firstCallId: firstTurnFileOps[0]?.callId || '',
+        callIds: new Set(allOps.map((o) => o.callId).filter(Boolean)),
+        firstOpEndMs: computeFirstOpEndMs(firstTurnFileOps),
+        window: computeTurnWindow(scopedTurns, firstTurnIdx),
+      });
+    } else if (convEntries.length > 0) {
+      // No transcript ops available for this file (hook-only edit): pick earliest recorded checkpoint
+      earliest = convEntries.reduce((best, cur) => ((Number(cur.ts) || 0) < (Number(best.ts) || 0) ? cur : best), convEntries[0]);
+    }
     const earliestState = readCheckpointState(earliest);
     if (earliestState) {
       return {
@@ -585,72 +843,46 @@ export async function resolveScopedFileBeforeAfter({
       };
     }
 
-    const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
-    if (headRes.status === 'error') {
-      return { ok: false, error: headRes.error };
-    }
-    const sameAsHead = headRes.status === 'found' && disk.existed && headRes.buf.equals(disk.buf);
-    if (sameAsHead && !disk.buf.includes(0)) {
-      // File was already committed during this session -> reconstruct session diff from transcript ops
-      const parsed = parseConversationTurns(conversationId, { fallbackCwd: fallbackCwd || wsCanon });
-      const allOps: TranscriptOp[] = [];
-      for (const t of parsed.turns || []) {
-        for (const op of t.ops || []) {
-          if (op.absPath === absPath) allOps.push(op);
-        }
-      }
-      if (allOps.length > 0) {
-        const rev = reversePatchTextOps(disk.buf.toString('utf-8'), allOps);
-        if (rev.ok) {
-          return {
-            ok: true,
-            repoRoot: baseRoot,
-            relPath: safeRel,
-            absPath,
-            beforeExisted: rev.existed,
-            beforeBuf: rev.existed ? Buffer.from(rev.text, 'utf-8') : Buffer.alloc(0),
-            afterExisted: disk.existed,
-            afterBuf: disk.buf,
-            canUseLiveRightFile: disk.existed,
-            scope: 'session',
-            turnNumber: null,
-            leftTag: 'SESSION-BEFORE',
-            rightTag: 'SESSION-AFTER',
-            source: 'session-reverse-patch',
-          };
-        }
+    if (allOps.length > 0 && disk.existed && !disk.buf.includes(0)) {
+      const rev = reversePatchTextOps(disk.buf.toString('utf-8'), allOps);
+      if (rev.ok) {
+        return {
+          ok: true,
+          repoRoot: baseRoot,
+          relPath: safeRel,
+          absPath,
+          beforeExisted: rev.existed,
+          beforeBuf: rev.existed ? Buffer.from(rev.text, 'utf-8') : Buffer.alloc(0),
+          afterExisted: disk.existed,
+          afterBuf: disk.buf,
+          canUseLiveRightFile: disk.existed,
+          scope: 'session',
+          turnNumber: null,
+          leftTag: 'SESSION-BEFORE',
+          rightTag: 'SESSION-AFTER',
+          source: 'session-reverse-patch',
+        };
       }
     }
   }
 
-  // 3. Git working-tree diff (default & fallback): HEAD vs live working-tree file
-  const headRes = await readHeadCandidatesBuffer(gitRoot, headCandidates);
-  if (headRes.status === 'error') {
-    return { ok: false, error: headRes.error };
+  // 3. Git working-tree / staged diff (default & fallback): HEAD vs live working-tree or staged index
+  const gitBase = cachedGitBase || await resolveGitBaseline({
+    gitRoot,
+    baseRoot,
+    safeRel,
+    absPath,
+    headCandidates,
+    disk,
+    normScope,
+  });
+  if (gitBase.kind === 'error') {
+    return { ok: false, error: gitBase.error };
   }
-  const beforeExisted = headRes.status === 'found';
-  const beforeBuf = headRes.status === 'found' ? headRes.buf : Buffer.alloc(0);
-  const beforeRelPath = headRes.status === 'found' ? headRes.matchedRel : safeRel;
-  if (!disk.existed && !beforeExisted) {
+  if (gitBase.kind === 'missing') {
     return { ok: false, error: `文件既不在工作区也不在 HEAD 中: ${safeRel}` };
   }
-  return {
-    ok: true,
-    repoRoot: baseRoot,
-    relPath: safeRel,
-    beforeRelPath,
-    absPath,
-    beforeExisted,
-    beforeBuf,
-    afterExisted: disk.existed,
-    afterBuf: disk.buf,
-    canUseLiveRightFile: disk.existed,
-    scope: normScope,
-    turnNumber: null,
-    leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
-    rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
-    source: 'git-head',
-  };
+  return gitBase.snapshot;
 }
 
 export interface ResolveAllScopedFilesOptions {

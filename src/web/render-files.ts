@@ -98,8 +98,15 @@ function renderExpandedDiff(scope: DiffScope, f: DiffFileCard, fileName: string,
   if (cached.error && !cached.hunks?.length) {
     return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading" style="color:var(--jp-del-fg)">${esc(t('loadFailed'))}: ${esc(cached.error)}</div></div>`;
   }
-  if (cached.reason) {
-    return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">${esc(cached.reason)}</div></div>`;
+  const reasonText = cached.reasonCode === 'diffTooLarge'
+    ? t('diffReasonTooLarge')
+    : cached.reasonCode === 'fileTooLarge'
+      ? t('diffReasonFileTooLarge')
+      : cached.reasonCode === 'binaryFile'
+        ? t('diffReasonBinary')
+        : (cached.reason || '');
+  if (reasonText) {
+    return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">${esc(reasonText)}</div></div>`;
   }
   if (!cached.hunks?.length) {
     return `<div class="diff-box" data-diff-card="${esc(f.path)}"><div class="diff-loading">${esc(t('noTextDiff'))}</div></div>`;

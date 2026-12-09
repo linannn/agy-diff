@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import type { RewindResult, SingleFileDiffResult } from '../shared/types.ts';
 import { getSingleFileDiff } from './diff-engine.ts';
 import { rewindChanges } from './rewind-engine.ts';
 import { getSessionSingleFileDiff, getTurnSingleFileDiff } from './transcript-tracker.ts';
+import { isDirectMemberOfRoot } from './worktree-discovery.ts';
 
 export interface RouteErrorResult {
   status: 400 | 403 | 404 | 500;
@@ -79,4 +82,31 @@ export async function handleRewindRequest(
     fallbackCwd: anchor || workspace,
   });
   return { status: 200, body: res };
+}
+
+/**
+ * Compact SHA-1 stat digest for non-Git workspaces so ETag polling and frontend
+ * fileDiffCache invalidate when displayed files are edited or deleted on disk,
+ * without growing the query string with raw paths.
+ */
+export function computeNonGitFilesSig(paths: Iterable<string>, scopeRoot = ''): string {
+  const filtered: string[] = [];
+  for (const p of paths) {
+    if (!p) continue;
+    if (scopeRoot && !isDirectMemberOfRoot(scopeRoot, p)) continue;
+    filtered.push(p);
+  }
+  if (filtered.length === 0) return '';
+  const hash = createHash('sha1');
+  for (const p of filtered.sort().slice(0, 200)) {
+    hash.update(p);
+    hash.update('\0');
+    try {
+      const lst = lstatSync(p);
+      hash.update(`1:${lst.size}:${Math.trunc(lst.mtimeMs)}\n`);
+    } catch {
+      hash.update('0\n');
+    }
+  }
+  return hash.digest('hex').slice(0, 16);
 }

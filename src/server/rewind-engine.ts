@@ -53,6 +53,7 @@ export interface RewindCheckpointEntry {
   existed: boolean;
   blobHash?: string | null;
   size?: number;
+  mode?: number;
   [key: string]: unknown;
 }
 
@@ -466,12 +467,28 @@ export interface FindCheckpointOptions {
   canonAbs: string;
   firstCallId?: string;
   callIds?: Set<string> | null;
+  firstOpEndMs?: number;
   window?: TurnTimeWindow | null;
+}
+
+/**
+ * Computes an upper timestamp bound for the first op when multiple ops touch the same file
+ * across distinct steps in one turn (used to exclude later-step checkpoints when firstCallId is empty).
+ */
+export function computeFirstOpEndMs(fileOps: TranscriptOp[]): number {
+  if (!fileOps || fileOps.length < 2) return 0;
+  const firstMs = parseTsMs(fileOps[0]?.createdAt);
+  if (!firstMs) return 0;
+  for (let i = 1; i < fileOps.length; i++) {
+    const ms = parseTsMs(fileOps[i]?.createdAt);
+    if (ms > firstMs) return ms;
+  }
+  return 0;
 }
 
 export function findEarliestCheckpointForTurn(
   entries: RewindCheckpointEntry[],
-  { conversationId, canonAbs, firstCallId = '', window }: FindCheckpointOptions,
+  { conversationId, canonAbs, firstCallId = '', callIds = null, firstOpEndMs = 0, window }: FindCheckpointOptions,
 ): RewindCheckpointEntry | null {
   // Priority 1: Exact first-op toolCallId match.
   // When `firstCallId` is known, never fall back to a later callId in the same turn,
@@ -486,16 +503,18 @@ export function findEarliestCheckpointForTurn(
   }
 
   // Priority 2: Non-overlapping timestamp window (for legacy entries without toolCallId;
-  // never accept an entry whose toolCallId proves it belongs to a later call)
+  // never accept an entry whose toolCallId or step timestamp proves it belongs to a later call)
   if (!window || !window.hasTimestamps) return null;
 
   let earliest: RewindCheckpointEntry | null = null;
   for (const e of entries) {
     if (conversationId && e.conversationId !== conversationId) continue;
     if (firstCallId && e.toolCallId && e.toolCallId !== firstCallId) continue;
+    if (!firstCallId && e.toolCallId && callIds?.has(e.toolCallId)) continue;
     const ts = Number(e.ts) || 0;
     if (ts < window.startMs) continue;
     if (Number.isFinite(window.endMs) && ts >= window.endMs) continue;
+    if (firstOpEndMs > 0 && ts >= firstOpEndMs) continue;
     if (e.canonAbs !== canonAbs) continue;
     if (!earliest || ts < (earliest.ts || 0)) earliest = e;
   }
@@ -585,6 +604,7 @@ export function getRewindInfo(
         canonAbs: absPath,
         firstCallId: fileOps[0]?.callId || '',
         callIds,
+        firstOpEndMs: computeFirstOpEndMs(fileOps),
         window: win,
       });
       if (ckpt) snapFiles++;
@@ -696,6 +716,9 @@ function applyReversePatchOps(absPath: string, ops: TranscriptOp[]): ReversePatc
 
   for (let i = ops.length - 1; i >= 0; i--) {
     const op = ops[i];
+    if (!op.resolved) {
+      return { ok: false, reason: '编辑操作尚未确认成功落盘且无 PreToolUse 快照，为防误改已跳过' };
+    }
     if (op.tool !== 'edit_file' && op.tool !== 'apply_edits_hunk') {
       return { ok: false, reason: '包含整文件重写操作且无 PreToolUse 快照，无法反向补丁还原' };
     }
@@ -853,8 +876,20 @@ async function readGitHeadFileStrict(rootCanon: string, relPath: string): Promis
   }
 }
 
+const UNMERGED_GIT_XY = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+
+function computeRestoredGitMode(gitMode: number, existingBackup?: UndoBackupFileEntry): number {
+  if (!existingBackup || !existingBackup.existed) return gitMode;
+  const base = existingBackup.mode & 0o777;
+  if ((gitMode & 0o111) !== 0) {
+    const execBits = (base & 0o444) >> 2;
+    return base | (execBits || 0o100);
+  }
+  return base & ~0o111;
+}
+
 type ReadGitIndexResult =
-  | { ok: true; state: GitIndexState | null }
+  | { ok: true; state: GitIndexState | null; unmerged?: boolean }
   | { ok: false; error: string };
 
 async function readGitIndexEntry(rootCanon: string, relPath: string): Promise<ReadGitIndexResult> {
@@ -876,8 +911,8 @@ async function readGitIndexEntry(rootCanon: string, relPath: string): Promise<Re
       return { ok: true, state: { existed: false } };
     }
     if (matched.length > 1 || matched[0].stage !== '0') {
-      // Unmerged conflict stages: skip exact index snapshot instead of guessing merge stages
-      return { ok: true, state: null };
+      // Unmerged conflict stages: signal conflict so caller rejects instead of wiping stages
+      return { ok: true, state: null, unmerged: true };
     }
     return { ok: true, state: { existed: true, mode: matched[0].mode, oid: matched[0].oid } };
   } catch (err: unknown) {
@@ -1106,6 +1141,7 @@ export async function rewindChanges({
           canonAbs: checked.absPath,
           firstCallId: fileOps[0]?.callId || '',
           callIds,
+          firstOpEndMs: computeFirstOpEndMs(fileOps),
           window: win,
         });
 
@@ -1128,6 +1164,7 @@ export async function rewindChanges({
               relPath: checked.relPath,
               action: 'write',
               buffer: buf,
+              ...(typeof ckpt.mode === 'number' && Number.isFinite(ckpt.mode) ? { mode: ckpt.mode & 0o777 } : {}),
               source: 'snapshot',
             });
           }
@@ -1180,9 +1217,21 @@ export async function rewindChanges({
       if (!statusRes.ok) {
         return { ok: false, error: statusRes.error || '无法检查 Git 文件状态' };
       }
+      if (statusRes.found && UNMERGED_GIT_XY.has(statusRes.xy)) {
+        return {
+          ok: false,
+          error: '该文件处于 Git 合并冲突状态，请先使用 Git 解决冲突（如 git checkout --ours/--theirs），已拒绝自动撤回',
+        };
+      }
 
       // Handle renamed file (`R` in index): restore original path from HEAD + delete new path + unstage both!
       if (statusRes.found && statusRes.xy[0] === 'R' && statusRes.origPath) {
+        if (statusRes.origPath.toLowerCase() === gitRel.toLowerCase() && statusRes.origPath !== gitRel) {
+          return {
+            ok: false,
+            error: `该文件为仅修改大小写的重命名（${statusRes.origPath} → ${gitRel}），为避免大小写不敏感文件系统误删已拒绝自动撤回，请使用 git mv 恢复`,
+          };
+        }
         const origAbsCandidate = join(gitRoot, statusRes.origPath);
         const origChecked = validateSafeRewindTarget(gitRoot, origAbsCandidate);
         if (!origChecked.ok) return { ok: false, error: origChecked.error };
@@ -1234,8 +1283,10 @@ export async function rewindChanges({
             source: 'git-head',
             unstageAfter: true,
           });
-        } else if (statusRes.found && (statusRes.xy === '??' || statusRes.xy[0] === 'A') && checked.exists) {
-          label = `移除新建文件 ${basename(checked.relPath)}`;
+        } else if (statusRes.found && ((statusRes.xy === '??' && checked.exists) || statusRes.xy[0] === 'A')) {
+          label = checked.exists
+            ? `移除新建文件 ${basename(checked.relPath)}`
+            : `取消暂存新建文件 ${basename(checked.relPath)}`;
           plans.push({
             absPath: checked.absPath,
             relPath: checked.relPath,
@@ -1279,6 +1330,12 @@ export async function rewindChanges({
       if (!idxRes.ok) {
         return { ok: false, error: idxRes.error };
       }
+      if (idxRes.unmerged) {
+        return {
+          ok: false,
+          error: '该文件在 Git 暂存区包含未合并冲突阶段，已拒绝自动撤回以防破坏冲突状态',
+        };
+      }
       if (idxRes.state) {
         preIndexByAbs.set(plan.absPath, { gitRoot: gRoot, gitRel: gRel, state: idxRes.state });
       }
@@ -1304,7 +1361,10 @@ export async function rewindChanges({
     for (const plan of plans) {
       try {
         if (plan.action === 'write') {
-          atomicWriteBuffer(plan.absPath, plan.buffer, plan.mode ?? backupModeByAbs.get(plan.absPath) ?? 0o644);
+          const writeMode = plan.source === 'git-head' && typeof plan.mode === 'number'
+            ? computeRestoredGitMode(plan.mode, backupByAbs.get(plan.absPath))
+            : (plan.mode ?? backupModeByAbs.get(plan.absPath) ?? 0o644);
+          atomicWriteBuffer(plan.absPath, plan.buffer, writeMode);
           let indexMeta: { gitRoot: string; gitRel: string; preIndex: GitIndexState; postIndex: GitIndexState } | null = null;
           if (plan.unstageAfter) {
             const gRoot = plan.gitRoot || rootCanon;

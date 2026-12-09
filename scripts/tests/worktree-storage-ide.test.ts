@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { analyzeWorkspaceDiff, getSingleFileDiff } from '../../src/server/diff-engine.ts';
 import { resolveAllScopedFilesBeforeAfter, resolveScopedFileBeforeAfter } from '../../src/server/diff-snapshot-resolver.ts';
@@ -861,7 +861,7 @@ export async function run(ctx: TestContext): Promise<void> {
       conversationId: tdConvId,
     });
     assert.ok(sessSnap.ok);
-    assert.equal(sessSnap.beforeBuf.toString('utf-8'), v1, 'Session diff must start from earliest session snapshot (v1)');
+    assert.equal(sessSnap.beforeBuf.toString('utf-8'), 'export const v = 0;\n', 'Uncommitted session diff must match sidebar/README and compare against HEAD (v0)');
     assert.equal(sessSnap.afterBuf.toString('utf-8'), v3);
 
     const gitSnap = await resolveScopedFileBeforeAfter({
@@ -873,6 +873,122 @@ export async function run(ctx: TestContext): Promise<void> {
     assert.ok(gitSnap.ok);
     assert.equal(gitSnap.beforeBuf.toString('utf-8'), 'export const v = 0;\n', 'Git diff must compare against HEAD (v0)');
     assert.equal(gitSnap.afterBuf.toString('utf-8'), v3);
+
+    // 16d-2. D11: MM net-zero working tree & AD staged-then-deleted must resolve staged content for external IDE
+    const mmFile = join(tdRepo, 'src', 'staged-only.ts');
+    writeFileSync(mmFile, 'export const s = 0;\n', 'utf-8');
+    execFileSync('git', ['add', 'src/staged-only.ts'], { cwd: tdRepo });
+    execFileSync('git', ['commit', '-m', 'add staged-only'], { cwd: tdRepo, stdio: 'ignore' });
+    writeFileSync(mmFile, 'export const s = 1;\n', 'utf-8');
+    execFileSync('git', ['add', 'src/staged-only.ts'], { cwd: tdRepo });
+    writeFileSync(mmFile, 'export const s = 0;\n', 'utf-8');
+    const mmResolved = await resolveScopedFileBeforeAfter({ workspace: tdRepo, relPath: 'src/staged-only.ts', scope: 'git' });
+    assert.equal(mmResolved.ok, true);
+    if (mmResolved.ok) {
+      assert.equal(mmResolved.beforeBuf.toString('utf-8'), 'export const s = 0;\n');
+      assert.equal(mmResolved.afterBuf.toString('utf-8'), 'export const s = 1;\n', 'MM net-zero must fall back to staged blob');
+      assert.equal(mmResolved.source, 'git-staged');
+    }
+    const adIdeFile = join(tdRepo, 'src', 'ad-ide.ts');
+    writeFileSync(adIdeFile, 'export const ad = 1;\n', 'utf-8');
+    execFileSync('git', ['add', 'src/ad-ide.ts'], { cwd: tdRepo });
+    rmSync(adIdeFile);
+    const adResolved = await resolveScopedFileBeforeAfter({ workspace: tdRepo, relPath: 'src/ad-ide.ts', scope: 'git' });
+    assert.equal(adResolved.ok, true, `AD external diff resolution failed: ${adResolved.ok ? '' : adResolved.error}`);
+    if (adResolved.ok) {
+      assert.equal(adResolved.beforeExisted, false);
+      assert.equal(adResolved.afterBuf.toString('utf-8'), 'export const ad = 1;\n');
+      assert.equal(adResolved.source, 'git-staged');
+    }
+    // Clean up extra staged test files before batch checks
+    execFileSync('git', ['reset', '-q', 'HEAD', '--', 'src/staged-only.ts', 'src/ad-ide.ts'], { cwd: tdRepo });
+
+    // Unmerged conflict file whose working tree matches HEAD must NOT be misclassified as STAGED-DELETED
+    const uuIdeRepo = join(tempRoot, 'uu-ide-repo');
+    initGitRepo(uuIdeRepo);
+    const uuFile = join(uuIdeRepo, 'conflict.txt');
+    writeFileSync(uuFile, 'base\n', 'utf-8');
+    execFileSync('git', ['add', 'conflict.txt'], { cwd: uuIdeRepo });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: uuIdeRepo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', '-b', 'other'], { cwd: uuIdeRepo, stdio: 'ignore' });
+    writeFileSync(uuFile, 'theirs\n', 'utf-8');
+    execFileSync('git', ['commit', '-am', 'theirs'], { cwd: uuIdeRepo, stdio: 'ignore' });
+    execFileSync('git', ['checkout', 'main'], { cwd: uuIdeRepo, stdio: 'ignore' });
+    writeFileSync(uuFile, 'ours\n', 'utf-8');
+    execFileSync('git', ['commit', '-am', 'ours'], { cwd: uuIdeRepo, stdio: 'ignore' });
+    try {
+      execFileSync('git', ['merge', 'other'], { cwd: uuIdeRepo, stdio: 'ignore' });
+    } catch {
+      // Expected merge conflict
+    }
+    writeFileSync(uuFile, 'ours\n', 'utf-8');
+    const uuResolved = await resolveScopedFileBeforeAfter({ workspace: uuIdeRepo, relPath: 'conflict.txt', scope: 'git' });
+    assert.equal(uuResolved.ok, true);
+    if (uuResolved.ok) {
+      assert.notEqual(uuResolved.rightTag, 'STAGED-DELETED', 'Unmerged conflict matching HEAD must NOT be reported as STAGED-DELETED');
+      assert.equal(uuResolved.afterExisted, true);
+    }
+
+    // 16d-3. D12: Committed session file falls back to provable earliest snapshot (v1 -> v3),
+    // and never mislabels a later intermediate snapshot as SESSION-BEFORE when first edit lacks a snapshot
+    const committedRepo = join(tempRoot, 'committed-session-repo');
+    initGitRepo(committedRepo);
+    const cFile = join(committedRepo, 'a.ts');
+    writeFileSync(cFile, 'export const a = 0;\n', 'utf-8');
+    execFileSync('git', ['add', '.'], { cwd: committedRepo });
+    execFileSync('git', ['commit', '-m', 'v0'], { cwd: committedRepo, stdio: 'ignore' });
+    writeFileSync(cFile, 'export const a = 3;\n', 'utf-8');
+    execFileSync('git', ['commit', '-am', 'commit session edits'], { cwd: committedRepo, stdio: 'ignore' });
+
+    const cConv = '56666666-5555-4555-8555-555555555555';
+    const cLogs = join(tempAppData, 'brain', cConv, '.system_generated', 'logs');
+    mkdirSync(cLogs, { recursive: true });
+    const canonCFile = canonicalizePath(cFile);
+    writeFileSync(
+      join(cLogs, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-01T11:00:00Z', content: 'Edit twice' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-01T11:00:02Z',
+          tool_calls: [
+            { id: 'c_op1', name: 'write_file', args: { Path: canonCFile, Content: 'export const a = 2;\n', Overwrite: true } },
+            { id: 'c_op2', name: 'write_file', args: { Path: canonCFile, Content: 'export const a = 3;\n', Overwrite: true } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'c_op1', content: `Wrote ${canonCFile}` }),
+        JSON.stringify({ type: 'GENERIC', tool_call_id: 'c_op2', content: `Wrote ${canonCFile}` }),
+      ].join('\n') + '\n',
+      'utf-8',
+    );
+    const hashMid = createHash('sha256').update('export const a = 2;\n').digest('hex');
+    writeFileSync(join(blobsDir16, hashMid), 'export const a = 2;\n', 'utf-8');
+    appendFileSync(
+      join(tempDataDir, 'rewind-index.jsonl'),
+      JSON.stringify({ id: 'ckpt_c_2', ts: Date.parse('2026-12-01T11:00:03Z'), conversationId: cConv, toolCallId: 'c_op2', absPath: canonCFile, existed: true, blobHash: hashMid, size: 20 }) + '\n',
+      'utf-8',
+    );
+    invalidateRewindCaches();
+    const midOnlySess = await resolveScopedFileBeforeAfter({ workspace: committedRepo, relPath: 'a.ts', scope: 'session', conversationId: cConv });
+    assert.equal(midOnlySess.ok, true);
+    if (midOnlySess.ok) {
+      assert.notEqual(midOnlySess.source, 'session-snapshot', 'Must NOT label intermediate c_op2 snapshot as SESSION-BEFORE');
+    }
+    const hashStart = createHash('sha256').update('export const a = 1;\n').digest('hex');
+    writeFileSync(join(blobsDir16, hashStart), 'export const a = 1;\n', 'utf-8');
+    appendFileSync(
+      join(tempDataDir, 'rewind-index.jsonl'),
+      JSON.stringify({ id: 'ckpt_c_1', ts: Date.parse('2026-12-01T11:00:01Z'), conversationId: cConv, toolCallId: 'c_op1', absPath: canonCFile, existed: true, blobHash: hashStart, size: 20 }) + '\n',
+      'utf-8',
+    );
+    invalidateRewindCaches();
+    const provableSess = await resolveScopedFileBeforeAfter({ workspace: committedRepo, relPath: 'a.ts', scope: 'session', conversationId: cConv });
+    assert.equal(provableSess.ok, true);
+    if (provableSess.ok) {
+      assert.equal(provableSess.source, 'session-snapshot');
+      assert.equal(provableSess.beforeBuf.toString('utf-8'), 'export const a = 1;\n');
+      assert.equal(provableSess.afterBuf.toString('utf-8'), 'export const a = 3;\n');
+    }
 
     // 16e. Batch all-files diff resolution per scope + recursive diff-cache cleanup
     const batchT1 = await resolveAllScopedFilesBeforeAfter({

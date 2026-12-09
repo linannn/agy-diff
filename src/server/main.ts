@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { pickRecommendedIdeForStacks } from '../shared/ide-fit.ts';
 import type { AgentEditsState, ApiDiffResponse, DiffFileCard, SavePrefsResult, WorkspaceDiffResult } from '../shared/types.ts';
-import { handleFileDiffRequest, handleRewindRequest } from './api-handlers.ts';
+import { computeNonGitFilesSig, handleFileDiffRequest, handleRewindRequest } from './api-handlers.ts';
 import { analyzeWorkspaceDiff } from './diff-engine.ts';
 import { openAllDiffInIde, openDiffInIde } from './ide-diff-launcher.ts';
 import {
@@ -166,7 +166,10 @@ app.api('/api/diff', async (data): Promise<ApiDiffResponse> => {
     .map((t) => `${t.projectGroupId || ''}:${t.root}:${t.branch}:${t.sessionCount}:${t.dirtyCount}`)
     .join(';');
   const rewindInfo = getRewindInfo(convId, repoForSig, { fallbackCwd: anchorWs });
-  const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}`;
+  const nonGitFsSig = !diff.isGitRepo && agentTouchedSet.size > 0
+    ? computeNonGitFilesSig(agentTouchedSet, repoForSig)
+    : '';
+  const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}|ng=${nonGitFsSig}`;
   const combinedEtag = `${diff.etag || 'none'}|${repoForSig}|${targetsSig}|${ideSig}|${openedByIdeSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.maxStorageMb || 64}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
 
   if (clientEtag && (diff.unchanged || !diff.isGitRepo) && clientEtag === combinedEtag) {
@@ -258,7 +261,9 @@ app.api('/api/diff', async (data): Promise<ApiDiffResponse> => {
     savedIde,
     prefs,
     diff: fullDiff,
-    turnView,
+    turnView: (!fullDiff.isGitRepo && nonGitFsSig)
+      ? { ...turnView, etag: `${turnView.etag || 'none'}:ng=${nonGitFsSig}` }
+      : turnView,
     rewindInfo,
     sessionView: {
       totalFiles: sessionFiles.length,

@@ -325,9 +325,10 @@ export function renderChromeView(): void {
           ${[...turnView.turnsMeta].reverse().map((tm, idx) => {
             const isSelected = turnView.selectedTurn?.turnNumber === tm.turnNumber;
             const prefix = idx === 0 ? t('turnLatest') : t('turnNth', { n: tm.turnNumber });
+            const optVal = idx === 0 ? '' : String(tm.turnNumber);
             const tSnap = state.data?.rewindInfo?.turnSnapshots?.[tm.turnNumber];
             const snapTag = tSnap?.hasExactSnapshot ? ' · ⏱' : (tSnap?.hasPartialSnapshot ? ' · ◷' : '');
-            return `<option value="${tm.turnNumber}" ${isSelected ? 'selected' : ''}>${esc(prefix)} · ${esc(tm.prompt)} (${esc(t('turnFilesUnit', { n: tm.fileCount }))}${snapTag})</option>`;
+            return `<option value="${optVal}" ${isSelected ? 'selected' : ''}>${esc(prefix)} · ${esc(tm.prompt)} (${esc(t('turnFilesUnit', { n: tm.fileCount }))}${snapTag})</option>`;
           }).join('')}
         </select>
         <button class="btn-rewind-turn ${isTurnRewindConfirming ? 'active' : ''}" id="btn-rewind-turn" title="${esc(turnSnapMeta?.hasExactSnapshot ? t('rewindTurnTipExact') : t('rewindTurnTipFallback'))}">

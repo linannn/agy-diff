@@ -400,15 +400,15 @@ export async function runStorageCleanup({
           .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0))
           .slice(-MAX_CHECKPOINTS);
 
-        if (existsSync(legacyJsonPath)) {
-          try { rmSync(legacyJsonPath, { force: true }); } catch { /* ignore */ }
-        }
         if (survivingEntries.length !== allCount || legacyEntries.length > 0) {
           if (survivingEntries.length === 0) {
             try { rmSync(jsonlPath, { force: true }); } catch { /* ignore */ }
           } else {
             atomicWriteText(jsonlPath, survivingEntries.map((e) => JSON.stringify(e)).join('\n') + '\n');
           }
+        }
+        if (existsSync(legacyJsonPath)) {
+          try { rmSync(legacyJsonPath, { force: true }); } catch { /* ignore */ }
         }
       }
 

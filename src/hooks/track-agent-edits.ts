@@ -68,6 +68,7 @@ interface SnapshotEntry {
   existed: boolean;
   blobHash: string | null;
   size: number;
+  mode?: number;
 }
 
 interface UndoRecordLike {
@@ -180,8 +181,8 @@ function isDryRunArgs(args: Record<string, unknown> | undefined): boolean {
 }
 
 function expandHomePath(p: string): string {
-  const s = String(p || '').trim();
-  if (!s) return '';
+  const s = String(p || '');
+  if (!s.trim()) return '';
   if (s === '~') return homedir();
   if (s.startsWith('~/') || s.startsWith('~\\')) return join(homedir(), s.slice(2));
   return s;
@@ -195,8 +196,9 @@ function canonicalizeLeafPath(targetPath: string): string {
 }
 
 function normalizeRelPosix(p: string): string {
-  return String(p || '')
-    .trim()
+  const raw = String(p || '');
+  if (!raw.trim()) return '';
+  return raw
     .replace(/\\/g, '/')
     .replace(/^(?:\.\/)+/, '')
     .replace(/\/+$/, '');
@@ -663,6 +665,7 @@ function buildPreEditSnapshotEntry(
   let existed = false;
   let blobHash: string | null = null;
   let size = 0;
+  let mode: number | undefined;
 
   try {
     let lst: Stats | null = null;
@@ -680,6 +683,7 @@ function buildPreEditSnapshotEntry(
       const buf = readFileSync(leafAbs);
       existed = true;
       size = buf.length;
+      mode = lst.mode & 0o777;
       blobHash = createHash('sha256').update(buf).digest('hex');
 
       const blobsDir = join(dataDir, 'rewind-blobs');
@@ -723,6 +727,7 @@ function buildPreEditSnapshotEntry(
     existed,
     blobHash,
     size,
+    ...(typeof mode === 'number' ? { mode } : {}),
   };
 }
 
@@ -1060,7 +1065,8 @@ function extractApplyEditsTargets(
   const byLeaf = new Map<string, ApplyEditsTarget>();
   for (const item of rawEdits) {
     if (!isPlainObject(item)) continue;
-    const rawPathOrig = String(item.path || item.Path || item.file_path || '').trim();
+    const rawPathOrig = String(item.path || item.Path || item.file_path || '');
+    if (!rawPathOrig.trim()) continue;
     const rawPath = expandHomePath(rawPathOrig);
     if (!rawPath || rawPath.includes('\0')) continue;
     const isExplicitAbs = isAbsolute(rawPath);
@@ -1173,11 +1179,11 @@ async function main(): Promise<void> {
 
   if (eventName === 'PreToolUse' && resolvedTool) {
     if (resolvedTool.kind === 'single') {
-      const editedPath = String(resolvedTool.args.Path || resolvedTool.args.path || resolvedTool.args.TargetFile || '').trim();
+      const editedPath = String(resolvedTool.args.Path || resolvedTool.args.path || resolvedTool.args.TargetFile || '');
       capturePreEditSnapshots(dataDir, {
         convId,
         candidateWorkspaces: baseRoots,
-        targetPaths: editedPath ? [editedPath] : [],
+        targetPaths: editedPath.trim() ? [editedPath] : [],
         toolName: resolvedTool.toolName,
         toolCallId,
         stepIdx,

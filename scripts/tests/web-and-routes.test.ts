@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { handleFileDiffRequest, handleRewindRequest } from '../../src/server/api-handlers.ts';
+import { computeNonGitFilesSig, handleFileDiffRequest, handleRewindRequest } from '../../src/server/api-handlers.ts';
 import { analyzeWorkspaceDiff, getSingleFileDiff, parseUnifiedDiff } from '../../src/server/diff-engine.ts';
 import { resolveAllScopedFilesBeforeAfter, resolveScopedFileBeforeAfter } from '../../src/server/diff-snapshot-resolver.ts';
 import { normalizeNoIndexPatchHeaders, runGitNoIndexDiff } from '../../src/server/ide-diff-launcher.ts';
@@ -1150,6 +1150,95 @@ export async function run(ctx: TestContext): Promise<void> {
   const cleanAfterUnlock = await runStorageCleanup({ mode: 'manual' });
   assert.equal(cleanAfterUnlock.ok, true);
   assert.equal(existsSync(busyCacheFile), false);
+
+  // 17x. D14: Legacy rewind-index.json migration must preserve old JSON if writing rewind-index.jsonl fails
+  const d14DataDir = join(tempRoot, 'd14-legacy-data');
+  mkdirSync(d14DataDir, { recursive: true });
+  const legacyJson = join(d14DataDir, 'rewind-index.json');
+  const blockedJsonl = join(d14DataDir, 'rewind-index.jsonl');
+  writeFileSync(
+    legacyJson,
+    JSON.stringify({
+      entries: [
+        { id: 'leg-1', ts: Date.now(), conversationId: 'conv-keep', absPath: '/tmp/keep.ts', existed: true, blobHash: 'a'.repeat(64), size: 10 },
+      ],
+    }),
+    'utf-8',
+  );
+  // Creating a directory at rewind-index.jsonl forces renameSync to throw EISDIR/ENOTDIR
+  mkdirSync(blockedJsonl, { recursive: true });
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = d14DataDir;
+  try {
+    await runStorageCleanup({ mode: 'auto', activeConversationId: 'conv-keep' });
+  } catch {
+    // Cleanup may log or propagate write failure; the invariant is legacyJson survives
+  } finally {
+    process.env.PLUGIN_DATA = prevPluginData;
+  }
+  assert.equal(existsSync(legacyJson), true, 'Failed JSONL migration must NOT delete legacy rewind-index.json');
+
+  // 17y. D15: Explicit PLUGIN_DATA + ANTIGRAVITY_APP_DATA_DIR must NOT leak into default $HOME/.gemini/antigravity
+  const fakeHome = join(tempRoot, 'd15-fake-home');
+  const leakConv = 'f9999999-1111-4222-8333-444444444444';
+  const leakLogs = join(fakeHome, '.gemini', 'antigravity', 'brain', leakConv, '.system_generated', 'logs');
+  mkdirSync(leakLogs, { recursive: true });
+  writeFileSync(
+    join(leakLogs, 'transcript.jsonl'),
+    JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Leaked default profile' }) + '\n',
+    'utf-8',
+  );
+  const prevHome = process.env.HOME;
+  const prevUserProfile = process.env.USERPROFILE;
+  process.env.HOME = fakeHome;
+  process.env.USERPROFILE = fakeHome;
+  invalidateTranscriptCache(leakConv);
+  try {
+    const isolatedParsed = parseConversationTurns(leakConv);
+    assert.equal(isolatedParsed.found, false, 'Transcript lookup must NOT scan default $HOME/.gemini when isolated app-data & plugin-data are configured');
+  } finally {
+    process.env.HOME = prevHome;
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevUserProfile;
+    invalidateTranscriptCache(leakConv);
+  }
+
+  // 17z. D16, D21, D22: Non-Git fs signature invalidates on delete; i18n preserves literal $&/$$; untracked binary/large exposes reasonCode
+  const nonGitDir = join(tempRoot, 'd16-non-git');
+  mkdirSync(nonGitDir, { recursive: true });
+  const ngFile = join(nonGitDir, 'draft.txt');
+  const outsideFile = join(tempRoot, 'outside.txt');
+  writeFileSync(ngFile, 'v1\n', 'utf-8');
+  writeFileSync(outsideFile, 'other\n', 'utf-8');
+  const sigPresent = computeNonGitFilesSig([ngFile, outsideFile], canonicalizePath(nonGitDir));
+  assert.match(sigPresent, /^[0-9a-f]{16}$/, 'Non-Git file signature must be a fixed-length SHA-1 digest');
+  writeFileSync(outsideFile, 'other-changed\n', 'utf-8');
+  assert.equal(
+    computeNonGitFilesSig([ngFile, outsideFile], canonicalizePath(nonGitDir)),
+    sigPresent,
+    'Out-of-workspace file edits must not churn non-Git ETag digest',
+  );
+  rmSync(ngFile);
+  const sigDeleted = computeNonGitFilesSig([ngFile, outsideFile], canonicalizePath(nonGitDir));
+  assert.notEqual(sigPresent, sigDeleted, 'Non-Git file signature must change when file is deleted on disk');
+
+  const enT = createTranslator('en');
+  assert.equal(
+    enT('promptCommentFallback', { path: 'a.ts', line: 5, label: 'a.ts:L5', text: 'Keep $& and $$ literal' }),
+    'Regarding `a.ts:5` (a.ts:L5):\nKeep $& and $$ literal',
+    'i18n interpolation must not interpret JS replacement patterns like $& or $$',
+  );
+
+  const d22BinFile = join(filterBatchRepo, 'img.bin');
+  const largeUntracked = join(filterBatchRepo, 'big-untracked.txt');
+  writeFileSync(d22BinFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+  writeFileSync(largeUntracked, 'a'.repeat(520 * 1024), 'utf-8');
+  const binDiff = await getSingleFileDiff(filterBatchRepo, 'img.bin');
+  assert.equal(binDiff.ok, true);
+  assert.equal(binDiff.reasonCode, 'binaryFile');
+  const bigUntrackedDiff = await getSingleFileDiff(filterBatchRepo, 'big-untracked.txt');
+  assert.equal(bigUntrackedDiff.ok, true);
+  assert.equal(bigUntrackedDiff.reasonCode, 'fileTooLarge');
 
   console.log('   ✓ Audit regressions (transcript errors/tools, binary/large, unwind, API routes, locks & web logic) passed');
 }
