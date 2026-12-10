@@ -9,7 +9,7 @@
     <div class="settings-head">
       <div class="settings-head-left">
         <span class="settings-title">${s(n("settingsHeading"))}</span>
-        <span class="version-tag">v${s("2.2.2")}</span>
+        <span class="version-tag">v${s("2.2.3")}</span>
       </div>
       <button class="btn btn-ghost" id="btn-close-settings" title="${s(n("settingsCloseTitle"))}">\u2715</button>
     </div>
