@@ -1703,6 +1703,75 @@ export async function run(ctx: TestContext): Promise<void> {
     'Ignored staged-deleted file must keep deleted diff semantics',
   );
 
+  // Edge case: renamed target (`impl.ts`) is edited after `git mv` (`RM api.ts -> impl.ts` + `?? api.ts`),
+  // causing `git diff -M HEAD` to break rename detection and emit `deleted file mode` for `api.ts`.
+  // Overview card, inline preview, on-demand detail (using card's actual oldPath or self oldPath), and IDE patch
+  // must still represent the untracked compatibility shim as an added new file.
+  writeFileSync(join(renameShimRepo, 'api.ts'), "export { load } from './impl';\n", 'utf-8');
+  writeFileSync(join(renameShimRepo, 'impl.ts'), 'export function load() { return 2; }\n', 'utf-8');
+
+  const editedRenameOverview = await analyzeWorkspaceDiff(renameShimRepo);
+  assert.equal(editedRenameOverview.ok, true);
+  const editedApiCard = (editedRenameOverview.files || []).find((f) => f.path === 'api.ts');
+  const editedImplCard = (editedRenameOverview.files || []).find((f) => f.path === 'impl.ts');
+  assert.ok(editedApiCard && editedImplCard, 'Overview must still list both api.ts and impl.ts after editing impl.ts');
+  assert.equal(editedApiCard.status, '??');
+  assert.equal(editedApiCard.oldPath, '', 'Untracked rename-source card must have empty oldPath');
+  assert.equal(editedApiCard.added, 1, 'Untracked rename-source card must count added lines from disk shim');
+  assert.equal(editedApiCard.removed, 0, 'Untracked rename-source card must not count deleted lines from old file');
+  const editedApiPreviewLines = (editedApiCard.previewDiff?.hunks || []).flatMap((h) => h.lines);
+  assert.ok(
+    editedApiPreviewLines.some((l) => l.type === 'add' && l.text.includes("export { load } from './impl';")),
+    'Overview inline preview must show new compatibility shim lines',
+  );
+  assert.ok(
+    !editedApiPreviewLines.some((l) => l.type === 'del'),
+    'Overview inline preview must not show deleted old implementation',
+  );
+  assert.equal(editedImplCard.status, 'RM');
+  assert.equal(editedImplCard.oldPath, 'api.ts');
+
+  const editedApiRouteByCard = await handleFileDiffRequest({
+    workspace: renameShimRepo,
+    path: 'api.ts',
+    scope: 'git',
+    oldPath: editedApiCard.oldPath,
+  });
+  assert.equal(editedApiRouteByCard.status, 200);
+  assert.equal(editedApiRouteByCard.body.ok, true);
+  if (editedApiRouteByCard.body.ok) {
+    const lines = (editedApiRouteByCard.body.hunks || []).flatMap((h) => h.lines);
+    assert.ok(lines.some((l) => l.type === 'add' && l.text.includes("export { load } from './impl';")));
+    assert.ok(!lines.some((l) => l.type === 'del'));
+  }
+
+  const editedApiRouteSelfOld = await handleFileDiffRequest({
+    workspace: renameShimRepo,
+    path: 'api.ts',
+    scope: 'git',
+    oldPath: 'api.ts',
+  });
+  assert.equal(editedApiRouteSelfOld.status, 200);
+  assert.equal(editedApiRouteSelfOld.body.ok, true);
+  if (editedApiRouteSelfOld.body.ok) {
+    const lines = (editedApiRouteSelfOld.body.hunks || []).flatMap((h) => h.lines);
+    assert.ok(lines.some((l) => l.type === 'add' && l.text.includes("export { load } from './impl';")));
+    assert.ok(!lines.some((l) => l.type === 'del'));
+  }
+
+  const editedImplRoute = await handleFileDiffRequest({
+    workspace: renameShimRepo,
+    path: 'impl.ts',
+    scope: 'git',
+    oldPath: editedImplCard.oldPath,
+  });
+  assert.equal(editedImplRoute.status, 200);
+  assert.equal(editedImplRoute.body.ok, true);
+  if (editedImplRoute.body.ok) {
+    const lines = (editedImplRoute.body.hunks || []).flatMap((h) => h.lines);
+    assert.ok(lines.some((l) => l.type === 'add' && l.text.includes('export function load() { return 2; }')));
+  }
+
   // Edge case: untracked file recreated at rename source with identical content to HEAD (`worktreeMatchesHead === true`)
   writeFileSync(join(renameShimRepo, 'api.ts'), 'export function load() { return 1; }\n', 'utf-8');
   const identicalShimSnap = await resolveScopedFileBeforeAfter({

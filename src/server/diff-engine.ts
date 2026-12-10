@@ -303,6 +303,19 @@ export function parseStatusMapZ(statusStdout: string): {
   return { statusMap, renameMap };
 }
 
+function collectUntrackedRenameSources(
+  statusMap: Map<string, string>,
+  renameMap: Map<string, string>,
+): Set<string> {
+  const sources = new Set<string>();
+  for (const [newPath, oldPath] of renameMap.entries()) {
+    if (statusMap.get(oldPath) === '??' && (statusMap.get(newPath) || '').includes('R')) {
+      sources.add(oldPath);
+    }
+  }
+  return sources;
+}
+
 /**
  * Returns true when `safeRel` is both an untracked (`??`) working-tree file and the
  * rename source (`oldPath`) of a staged rename (e.g. `git mv api.ts impl.ts` followed
@@ -313,13 +326,7 @@ export async function isUntrackedRenameSource(repoRoot: string, safeRel: string)
   const statusRes = await runGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall']);
   if (!statusRes.ok || !statusRes.stdout) return false;
   const { statusMap, renameMap } = parseStatusMapZ(statusRes.stdout);
-  if (statusMap.get(safeRel) !== '??') return false;
-  for (const [newPath, oldPath] of renameMap.entries()) {
-    if (oldPath === safeRel && (statusMap.get(newPath) || '').includes('R')) {
-      return true;
-    }
-  }
-  return false;
+  return collectUntrackedRenameSources(statusMap, renameMap).has(safeRel);
 }
 
 function safeReadRepoTextFile(repoRoot: string, relPath: string, absPath: string): string | null {
@@ -569,9 +576,14 @@ export async function analyzeWorkspaceDiff(
     }
   }
 
+  const untrackedRenameSources = collectUntrackedRenameSources(statusMap, renameMap);
   const untrackedContentMap = new Map<string, { lineCount: number; content: string; lines: string[] }>();
   for (const [relPath, code] of statusMap.entries()) {
-    if (code === '??' && !parsedMap.has(relPath)) {
+    const isUntrackedRenameSrc = untrackedRenameSources.has(relPath);
+    if (code === '??' && (!parsedMap.has(relPath) || isUntrackedRenameSrc)) {
+      if (isUntrackedRenameSrc) {
+        parsedMap.delete(relPath);
+      }
       const absPath = join(repoRoot, relPath);
       const content = safeReadRepoTextFile(repoRoot, relPath, absPath);
       if (content !== null) {
@@ -930,7 +942,7 @@ export async function getSingleFileDiff(
   const rawDiffStdout = diffRes.stdout && diffRes.stdout.trim() ? diffRes.stdout : '';
   const skipDeletedForUntrackedRename = Boolean(
     rawDiffStdout
-      && !oldPath
+      && (!oldPath || oldPath === safeRel)
       && /^deleted file mode /m.test(rawDiffStdout)
       && existsSync(absPath)
       && await isUntrackedRenameSource(repoRoot, safeRel),
