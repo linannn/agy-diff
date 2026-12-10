@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
-import { isGeneratedPath, parseStatusMapZ } from './diff-engine.ts';
+import { isGeneratedPath, isUntrackedRenameSource, parseStatusMapZ } from './diff-engine.ts';
 import { canonicalizePath, isStrictSubpath, resolvePathInsideRoot } from './path-safety.ts';
 import { loadAgentEditsState } from './prefs-store.ts';
 import {
@@ -400,15 +400,37 @@ async function resolveGitBaseline({
     source: 'git-staged',
   });
 
+  const makeUntrackedWorktreeSnapshot = (): ResolvedFileSnapshot => ({
+    ok: true,
+    repoRoot: baseRoot,
+    relPath: safeRel,
+    beforeRelPath: safeRel,
+    absPath,
+    beforeExisted: false,
+    beforeBuf: Buffer.alloc(0),
+    afterExisted: true,
+    afterBuf: disk.buf,
+    canUseLiveRightFile: true,
+    scope: normScope,
+    turnNumber: null,
+    leftTag: 'EMPTY',
+    rightTag: 'WORKTREE',
+    source: 'git-head',
+  });
+
   if (!worktreeMatchesHead) {
     // Staged deletion (`git rm --cached`) with a modified local copy (e.g. newly `.gitignore`d config):
-    // keep external single-file & batch diffs aligned with `git diff HEAD` instead of leaking local edits.
+    // keep external single-file & batch diffs aligned with `git diff HEAD` instead of leaking local edits,
+    // except when the old path is a staged rename source with a newly created untracked (`??`) file on disk.
     if (gitRoot && beforeExisted && disk.existed && beforeRelPath === safeRel) {
       const indexRes = await lookupStagedIndexEntry(gitRoot, safeRel);
       if (indexRes.status === 'error') {
         return { kind: 'error', error: indexRes.error };
       }
       if (indexRes.status === 'absent') {
+        if (await isUntrackedRenameSource(gitRoot, safeRel)) {
+          return { kind: 'diff', snapshot: makeUntrackedWorktreeSnapshot() };
+        }
         return { kind: 'diff', snapshot: makeStagedDeletedSnapshot() };
       }
     }
@@ -469,6 +491,9 @@ async function resolveGitBaseline({
       };
     }
     if (stagedRes.status === 'absent' && beforeExisted && disk.existed) {
+      if (beforeRelPath === safeRel && await isUntrackedRenameSource(gitRoot, safeRel)) {
+        return { kind: 'diff', snapshot: makeUntrackedWorktreeSnapshot() };
+      }
       return { kind: 'diff', snapshot: makeStagedDeletedSnapshot() };
     }
   }

@@ -1595,5 +1595,127 @@ export async function run(ctx: TestContext): Promise<void> {
   const postDeleteWarmPoll = await apiDiffHandler({ workspace: pollRepo, conversationId: pollConvId, etag: afterDeletePoll.etag });
   assert.equal(postDeleteWarmPoll.unchanged, true, 'Post-delete ETag must stabilize on subsequent poll');
 
+  // 17z7. 20261210: Staged rename (`git mv api.ts impl.ts`) + newly created untracked shim at `api.ts`
+  // must stay consistent across overview, `/api/file-diff`, single-file external IDE diff, and batch patch export.
+  const renameShimRepo = join(tempRoot, 'rename-shim-repo');
+  initGitRepo(renameShimRepo);
+  writeFileSync(join(renameShimRepo, 'api.ts'), 'export function load() { return 1; }\n', 'utf-8');
+  writeFileSync(join(renameShimRepo, 'ignored.local'), 'committed-ignored\n', 'utf-8');
+  execFileSync('git', ['add', 'api.ts', 'ignored.local'], { cwd: renameShimRepo });
+  execFileSync('git', ['commit', '-m', 'add api.ts and ignored.local'], { cwd: renameShimRepo, stdio: 'ignore' });
+  execFileSync('git', ['mv', 'api.ts', 'impl.ts'], { cwd: renameShimRepo });
+  writeFileSync(join(renameShimRepo, 'api.ts'), "export { load } from './impl';\n", 'utf-8');
+  execFileSync('git', ['rm', '--cached', 'ignored.local'], { cwd: renameShimRepo, stdio: 'ignore' });
+  writeFileSync(join(renameShimRepo, '.gitignore'), 'ignored.local\n', 'utf-8');
+  writeFileSync(join(renameShimRepo, 'ignored.local'), 'local-secret\n', 'utf-8');
+
+  const renameOverview = await analyzeWorkspaceDiff(renameShimRepo);
+  assert.equal(renameOverview.ok, true);
+  const apiOverviewCard = (renameOverview.files || []).find((f) => f.path === 'api.ts');
+  const implOverviewCard = (renameOverview.files || []).find((f) => f.path === 'impl.ts');
+  assert.ok(apiOverviewCard && implOverviewCard, 'Overview must list both untracked api.ts and renamed impl.ts');
+  assert.equal(apiOverviewCard.status, '??');
+  assert.equal(implOverviewCard.status, 'R');
+  assert.equal(implOverviewCard.oldPath, 'api.ts');
+
+  const apiSingleDiff = await getSingleFileDiff(renameShimRepo, 'api.ts');
+  assert.equal(apiSingleDiff.ok, true);
+  assert.equal(apiSingleDiff.hasGitDiff, true);
+  const apiSingleLines = (apiSingleDiff.hunks || []).flatMap((h) => h.lines);
+  assert.ok(
+    apiSingleLines.some((l) => l.type === 'add' && l.text.includes("export { load } from './impl';")),
+    'On-demand /api/file-diff for untracked shim at rename source must show new file lines',
+  );
+  assert.ok(
+    !apiSingleLines.some((l) => l.type === 'del' && l.text.includes('export function load()')),
+    'On-demand /api/file-diff must NOT show deleted old implementation for untracked rename-source shim',
+  );
+
+  const apiRouteDiff = await handleFileDiffRequest({ workspace: renameShimRepo, path: 'api.ts', scope: 'git' });
+  assert.equal(apiRouteDiff.status, 200);
+  assert.equal(apiRouteDiff.body.ok, true);
+  if (apiRouteDiff.body.ok) {
+    const routeLines = (apiRouteDiff.body.hunks || []).flatMap((h) => h.lines);
+    assert.ok(routeLines.some((l) => l.type === 'add' && l.text.includes("export { load } from './impl';")));
+    assert.ok(!routeLines.some((l) => l.type === 'del'));
+  }
+
+  const apiSingleSnap = await resolveScopedFileBeforeAfter({
+    workspace: renameShimRepo,
+    relPath: 'api.ts',
+    scope: 'git',
+  });
+  assert.equal(apiSingleSnap.ok, true);
+  if (apiSingleSnap.ok) {
+    assert.equal(apiSingleSnap.beforeExisted, false, 'Untracked shim at rename source must compare against EMPTY');
+    assert.equal(apiSingleSnap.afterExisted, true);
+    assert.equal(apiSingleSnap.afterBuf.toString('utf-8'), "export { load } from './impl';\n");
+    assert.equal(apiSingleSnap.canUseLiveRightFile, true);
+    assert.equal(apiSingleSnap.leftTag, 'EMPTY');
+    assert.equal(apiSingleSnap.rightTag, 'WORKTREE');
+  }
+
+  const renameBatch = await resolveAllScopedFilesBeforeAfter({
+    workspace: renameShimRepo,
+    scope: 'git',
+    includePaths: ['api.ts', 'impl.ts'],
+  });
+  assert.equal(renameBatch.ok, true);
+  if (renameBatch.ok) {
+    assert.equal(renameBatch.files.length, 2);
+    const rBefore = join(tempRoot, 'rename-shim-patch-before');
+    const rAfter = join(tempRoot, 'rename-shim-patch-after');
+    mkdirSync(rBefore, { recursive: true });
+    mkdirSync(rAfter, { recursive: true });
+    for (const item of renameBatch.files) {
+      const safeBeforeRel = (item.beforeRelPath || item.relPath).replace(/\\/g, '/');
+      if (item.beforeExisted) writeFileSync(join(rBefore, safeBeforeRel), item.beforeBuf);
+      if (item.afterExisted) writeFileSync(join(rAfter, item.relPath.replace(/\\/g, '/')), item.afterBuf);
+    }
+    const patchRes = await runGitNoIndexDiff(rBefore, rAfter, renameShimRepo);
+    assert.equal(patchRes.ok, true);
+    const patchText = normalizeNoIndexPatchHeaders(patchRes.stdout || '', rBefore, rAfter);
+    assert.ok(
+      patchText.includes("+export { load } from './impl';"),
+      'Batch IDE patch must include newly created compatibility shim api.ts',
+    );
+    assert.ok(
+      patchText.includes('impl.ts') && patchText.includes('+export function load() { return 1; }'),
+      'Batch IDE patch must also include renamed target impl.ts',
+    );
+  }
+
+  // Ignored staged-deleted file in the same repo must still preserve STAGED-DELETED semantics
+  const ignoredStillDelSnap = await resolveScopedFileBeforeAfter({
+    workspace: renameShimRepo,
+    relPath: 'ignored.local',
+    scope: 'git',
+  });
+  assert.equal(ignoredStillDelSnap.ok, true);
+  if (ignoredStillDelSnap.ok) {
+    assert.equal(ignoredStillDelSnap.afterExisted, false);
+    assert.equal(ignoredStillDelSnap.rightTag, 'STAGED-DELETED');
+  }
+  const ignoredStillDelDiff = await getSingleFileDiff(renameShimRepo, 'ignored.local');
+  assert.equal(ignoredStillDelDiff.ok, true);
+  assert.ok(
+    (ignoredStillDelDiff.hunks || []).flatMap((h) => h.lines).some((l) => l.type === 'del' && l.text.includes('committed-ignored')),
+    'Ignored staged-deleted file must keep deleted diff semantics',
+  );
+
+  // Edge case: untracked file recreated at rename source with identical content to HEAD (`worktreeMatchesHead === true`)
+  writeFileSync(join(renameShimRepo, 'api.ts'), 'export function load() { return 1; }\n', 'utf-8');
+  const identicalShimSnap = await resolveScopedFileBeforeAfter({
+    workspace: renameShimRepo,
+    relPath: 'api.ts',
+    scope: 'git',
+  });
+  assert.equal(identicalShimSnap.ok, true);
+  if (identicalShimSnap.ok) {
+    assert.equal(identicalShimSnap.beforeExisted, false, 'Identical untracked shim at rename source must not become STAGED-DELETED');
+    assert.equal(identicalShimSnap.afterExisted, true);
+    assert.equal(identicalShimSnap.rightTag, 'WORKTREE');
+  }
+
   console.log('   ✓ Audit regressions (transcript errors/tools, binary/large, unwind, API routes, locks & web logic) passed');
 }

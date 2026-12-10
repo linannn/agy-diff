@@ -303,6 +303,25 @@ export function parseStatusMapZ(statusStdout: string): {
   return { statusMap, renameMap };
 }
 
+/**
+ * Returns true when `safeRel` is both an untracked (`??`) working-tree file and the
+ * rename source (`oldPath`) of a staged rename (e.g. `git mv api.ts impl.ts` followed
+ * by creating a new untracked compatibility shim at `api.ts`).
+ */
+export async function isUntrackedRenameSource(repoRoot: string, safeRel: string): Promise<boolean> {
+  if (!repoRoot || !safeRel) return false;
+  const statusRes = await runGit(repoRoot, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall']);
+  if (!statusRes.ok || !statusRes.stdout) return false;
+  const { statusMap, renameMap } = parseStatusMapZ(statusRes.stdout);
+  if (statusMap.get(safeRel) !== '??') return false;
+  for (const [newPath, oldPath] of renameMap.entries()) {
+    if (oldPath === safeRel && (statusMap.get(newPath) || '').includes('R')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function safeReadRepoTextFile(repoRoot: string, relPath: string, absPath: string): string | null {
   try {
     const lst = lstatSync(absPath);
@@ -908,9 +927,17 @@ export async function getSingleFileDiff(
 
   let hunks: DiffHunk[] = [];
   let hasGitDiff = false;
-  if (diffRes.stdout && diffRes.stdout.trim()) {
+  const rawDiffStdout = diffRes.stdout && diffRes.stdout.trim() ? diffRes.stdout : '';
+  const skipDeletedForUntrackedRename = Boolean(
+    rawDiffStdout
+      && !oldPath
+      && /^deleted file mode /m.test(rawDiffStdout)
+      && existsSync(absPath)
+      && await isUntrackedRenameSource(repoRoot, safeRel),
+  );
+  if (rawDiffStdout && !skipDeletedForUntrackedRename) {
     hasGitDiff = true;
-    const parsed = parseUnifiedDiff(diffRes.stdout);
+    const parsed = parseUnifiedDiff(rawDiffStdout);
     const info = parsed.get(safeRel) || [...parsed.values()][0];
     hunks = info?.hunks || [];
   } else {
