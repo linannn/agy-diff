@@ -109,6 +109,7 @@ export interface CommentTarget {
   absPath: string;
   relPath: string;
   line: number;
+  lineRef?: string;
   label: string;
   codeLine: string;
   draft?: string;

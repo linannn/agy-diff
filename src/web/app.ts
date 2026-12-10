@@ -736,9 +736,11 @@ import {
     const trimmed = text.trim();
     if (!target || !trimmed || commentSending) return;
     target.draft = text;
+    const lineRef = target.lineRef || `L${target.line}`;
+    const isDeletedRef = lineRef.startsWith('-');
     const selection = target.codeLine
-      ? `${target.relPath}:${target.line} (${target.label})\n${target.codeLine}`
-      : `${target.relPath}:${target.line} (${target.label})`;
+      ? `${target.relPath}:${lineRef} (${target.label})\n${target.codeLine}`
+      : `${target.relPath}:${lineRef} (${target.label})`;
 
     if (window.sidecar?.ui?.addArtifactComment) {
       commentSending = true;
@@ -747,7 +749,7 @@ import {
           uri: pathToFileUri(target.absPath),
           comment: trimmed,
           selection,
-          pageTitle: `${target.relPath}:L${target.line}`,
+          pageTitle: `${target.relPath}:${lineRef}`,
         }));
       } catch (err) {
         showToast({ ok: false, text: t('toastCallErr', { err: getErrorMessage(err) }), cmd: '' });
@@ -758,7 +760,7 @@ import {
       showToast(
         {
           ok: true,
-          text: t('toastCommentAttached', { path: target.relPath, line: target.line }),
+          text: t('toastCommentAttached', { path: target.relPath, line: lineRef }),
           cmd: trimmed,
         },
         { autoHideMs: 4500 },
@@ -772,7 +774,7 @@ import {
       try {
         await Promise.resolve(window.sidecar.agent.sendMessage(t('promptCommentFallback', {
           path: target.relPath,
-          line: target.line,
+          line: isDeletedRef ? lineRef : target.line,
           label: target.label,
           text: trimmed,
         })));

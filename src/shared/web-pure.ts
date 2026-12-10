@@ -156,3 +156,28 @@ export function splitHunkIntoSections(
   }
   return sections;
 }
+
+export interface CommentLineMeta {
+  commentLine: number;
+  lineRef: string;
+  label: string;
+  isDeletedLine: boolean;
+}
+
+export function resolveCommentLineMeta(
+  fileName: string,
+  line: Pick<DiffLine, 'type' | 'oldLine' | 'newLine' | 'anchorNewLine'>,
+  fallbackLine: number,
+): CommentLineMeta {
+  const isDeletedLine = line.type === 'del' && line.oldLine != null;
+  const commentLine = isDeletedLine
+    ? line.oldLine!
+    : (line.newLine ?? line.anchorNewLine ?? fallbackLine);
+  const lineRef = isDeletedLine ? `-L${commentLine}` : `L${commentLine}`;
+  return {
+    commentLine,
+    lineRef,
+    label: `${fileName}:${lineRef}`,
+    isDeletedLine,
+  };
+}

@@ -16,8 +16,14 @@ export async function run(ctx: TestContext): Promise<void> {
   console.log('1. Testing multi-language AST (TS abstract class, React nested, class fields, Python, Java, Go generics, Kotlin)...');
   const tsxSample = `import React from 'react';
 export abstract class BaseStore {
-  abstract load(): void;
+  abstract load(id: string): Promise<void>;
   get status() { return 'ok'; }
+}
+export interface Store {
+  save(item: string): boolean;
+}
+export function execWithCallback(cb: { onDone(): void }): void {
+  cb.onDone();
 }
 export const UserCard = React.memo(React.forwardRef(({ id }: { id: string }, ref) => {
   return <div ref={ref}>{id}</div>;
@@ -35,7 +41,11 @@ export const handlers = {
   const tsxAst = await extractAstSymbols(tsxSample, '/virtual/UserCard.tsx');
   assert.equal(tsxAst.engine, 'tree-sitter');
   assert.ok(tsxAst.symbols.some((s) => s.kind === 'class' && s.name === 'BaseStore'), 'abstract_class_declaration must be detected');
+  assert.ok(tsxAst.symbols.some((s) => s.kind === 'method' && s.fullName === 'BaseStore.load' && s.params.includes('id: string')), 'abstract_method_signature must be extracted');
   assert.ok(tsxAst.symbols.some((s) => s.fullName === 'BaseStore.status'));
+  assert.ok(tsxAst.symbols.some((s) => s.kind === 'class' && s.name === 'Store'), 'interface_declaration must be detected');
+  assert.ok(tsxAst.symbols.some((s) => s.kind === 'method' && s.fullName === 'Store.save' && s.params.includes('item: string')), 'interface method_signature must be extracted');
+  assert.equal(tsxAst.symbols.some((s) => s.name === 'onDone'), false, 'Inline callback object_type method_signature must not be extracted as a top-level symbol');
   assert.ok(tsxAst.symbols.some((s) => s.name === 'UserCard'));
   assert.ok(tsxAst.symbols.some((s) => s.fullName === 'ApiClient.onError'));
   assert.ok(tsxAst.symbols.some((s) => s.fullName === 'ApiClient.fetchUser'));

@@ -866,6 +866,7 @@ export async function getSingleFileDiff(
         omittedLines: 0,
         reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
         reasonCode: 'diffTooLarge',
+        hasGitDiff: true,
       };
     }
     if (isUnbornHeadError(diffRes)) {
@@ -881,6 +882,7 @@ export async function getSingleFileDiff(
             omittedLines: 0,
             reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
             reasonCode: 'diffTooLarge',
+            hasGitDiff: true,
           };
         }
         diffRes = await runGit(repoRoot, [...diffArgs, '--', ...pathspecs]);
@@ -898,13 +900,16 @@ export async function getSingleFileDiff(
         omittedLines: 0,
         reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
         reasonCode: 'diffTooLarge',
+        hasGitDiff: true,
       };
     }
     return { ok: false, error: diffRes.stderr.trim() || 'git diff 执行失败' };
   }
 
   let hunks: DiffHunk[] = [];
+  let hasGitDiff = false;
   if (diffRes.stdout && diffRes.stdout.trim()) {
+    hasGitDiff = true;
     const parsed = parseUnifiedDiff(diffRes.stdout);
     const info = parsed.get(safeRel) || [...parsed.values()][0];
     hunks = info?.hunks || [];
@@ -924,27 +929,30 @@ export async function getSingleFileDiff(
             omittedLines: 0,
             reason: '单文件差异过大（>12MB），建议直接在外部 IDE 打开查看',
             reasonCode: 'diffTooLarge',
+            hasGitDiff: true,
           };
         }
         return { ok: false, error: cachedRes.stderr.trim() || 'git diff --cached 执行失败' };
       }
       if (cachedRes.stdout.trim()) {
+        hasGitDiff = true;
         const parsed = parseUnifiedDiff(cachedRes.stdout);
         const info = parsed.get(safeRel) || [...parsed.values()][0];
         hunks = info?.hunks || [];
       }
     } else if (existsSync(absPath)) {
+      hasGitDiff = true;
       try {
         const lst = lstatSync(absPath);
         if (lst.isSymbolicLink() || !lst.isFile()) {
           return { ok: false, error: '目标不是普通文件' };
         }
         if (lst.size > 512 * 1024) {
-          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '文件过大（>512KB），建议直接在外部 IDE 打开查看', reasonCode: 'fileTooLarge' };
+          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '文件过大（>512KB），建议直接在外部 IDE 打开查看', reasonCode: 'fileTooLarge', hasGitDiff: true };
         }
         const content = readFileSync(absPath, 'utf-8');
         if (content.includes('\0')) {
-          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '二进制文件，无法文本预览', reasonCode: 'binaryFile' };
+          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '二进制文件，无法文本预览', reasonCode: 'binaryFile', hasGitDiff: true };
         }
         const allLines = splitTextLines(content);
         hunks = allLines.length > 0
@@ -1016,5 +1024,6 @@ export async function getSingleFileDiff(
     truncated: omittedLines > 0,
     ...(full && omittedLines > 0 ? { reachedLimit: true } : {}),
     omittedLines,
+    ...(hasGitDiff ? { hasGitDiff: true } : {}),
   };
 }

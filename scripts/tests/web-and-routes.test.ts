@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { computeNonGitFilesSig, handleFileDiffRequest, handleRewindRequest } from '../../src/server/api-handlers.ts';
@@ -29,6 +29,7 @@ import {
   filterFileCards,
   makeCardKey,
   pathToFileUri,
+  resolveCommentLineMeta,
   shouldApplyHideNoise,
   splitHunkIntoSections,
   uriToPath,
@@ -1258,6 +1259,79 @@ export async function run(ctx: TestContext): Promise<void> {
   const bigUntrackedDiff = await getSingleFileDiff(filterBatchRepo, 'big-untracked.txt');
   assert.equal(bigUntrackedDiff.ok, true);
   assert.equal(bigUntrackedDiff.reasonCode, 'fileTooLarge');
+
+  // 17z2. D05 (20261209): Session file diff must NOT fall back to old committed transcript edits
+  // when the file currently has a mode-only Git change (100644 -> 100755) with 0 text hunks.
+  const modeRepo = join(tempRoot, 'd05-mode-only-repo');
+  initGitRepo(modeRepo);
+  const modeScript = join(modeRepo, 'deploy.sh');
+  writeFileSync(modeScript, '#!/bin/sh\necho v1\n', 'utf-8');
+  execFileSync('git', ['add', 'deploy.sh'], { cwd: modeRepo });
+  execFileSync('git', ['commit', '-m', 'init script'], { cwd: modeRepo, stdio: 'ignore' });
+  // Edit in session and commit it
+  writeFileSync(modeScript, '#!/bin/sh\necho v2\n', 'utf-8');
+  execFileSync('git', ['add', 'deploy.sh'], { cwd: modeRepo });
+  execFileSync('git', ['commit', '-m', 'update script text'], { cwd: modeRepo, stdio: 'ignore' });
+  const modeConvId = '55555555-6666-7777-8888-999999999999';
+  const modeLogsDir = join(tempAppData, 'brain', modeConvId, '.system_generated', 'logs');
+  mkdirSync(modeLogsDir, { recursive: true });
+  writeFileSync(
+    join(modeLogsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-09T11:00:00Z', content: 'Update deploy.sh' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-09T11:00:01Z',
+        tool_calls: [
+          {
+            id: 'call_mode_edit',
+            name: 'edit_file',
+            args: { Path: canonicalizePath(modeScript), Target: 'echo v1', Replacement: 'echo v2' },
+          },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'call_mode_edit', content: 'Successfully edited deploy.sh' }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateTranscriptCache(modeConvId);
+  // While Git is completely clean, session detail SHOULD fall back to committed history
+  const cleanSessionDiff = await handleFileDiffRequest({
+    scope: 'session',
+    workspace: modeRepo,
+    path: 'deploy.sh',
+    conversationId: modeConvId,
+  });
+  assert.equal(cleanSessionDiff.status, 200);
+  assert.equal(cleanSessionDiff.body.ok, true);
+  assert.ok((cleanSessionDiff.body.hunks?.length || 0) > 0, 'Clean committed session file must still fall back to session history');
+
+  // Now apply a mode-only change (staged via update-index for cross-platform, plus chmod on POSIX)
+  if (process.platform !== 'win32') {
+    chmodSync(modeScript, 0o755);
+  } else {
+    execFileSync('git', ['update-index', '--chmod=+x', 'deploy.sh'], { cwd: modeRepo });
+  }
+  const modeOnlySessionDiff = await handleFileDiffRequest({
+    scope: 'session',
+    workspace: modeRepo,
+    path: 'deploy.sh',
+    conversationId: modeConvId,
+  });
+  assert.equal(modeOnlySessionDiff.status, 200);
+  assert.equal(modeOnlySessionDiff.body.ok, true);
+  assert.equal(modeOnlySessionDiff.body.hasGitDiff, true, 'Mode-only Git change must report hasGitDiff=true');
+  assert.equal(modeOnlySessionDiff.body.hunks?.length || 0, 0, 'Mode-only Git change must NOT fall back to old committed session hunks');
+
+  // 17z3. D09 (20261209): Deleted lines preserve original oldLine (-L<n>) for review comments while keeping anchor for jumps
+  const delLine2 = resolveCommentLineMeta('app.ts', { type: 'del', oldLine: 2, newLine: null, anchorNewLine: 1 }, 1);
+  const delLine3 = resolveCommentLineMeta('app.ts', { type: 'del', oldLine: 3, newLine: null, anchorNewLine: 1 }, 1);
+  assert.deepEqual(delLine2, { commentLine: 2, lineRef: '-L2', label: 'app.ts:-L2', isDeletedLine: true });
+  assert.deepEqual(delLine3, { commentLine: 3, lineRef: '-L3', label: 'app.ts:-L3', isDeletedLine: true });
+  const addLine5 = resolveCommentLineMeta('app.ts', { type: 'add', oldLine: null, newLine: 5 }, 1);
+  assert.deepEqual(addLine5, { commentLine: 5, lineRef: 'L5', label: 'app.ts:L5', isDeletedLine: false });
+  const delNoOld = resolveCommentLineMeta('app.ts', { type: 'del', oldLine: null, newLine: null, anchorNewLine: 4 }, 1);
+  assert.deepEqual(delNoOld, { commentLine: 4, lineRef: 'L4', label: 'app.ts:L4', isDeletedLine: false });
 
   console.log('   ✓ Audit regressions (transcript errors/tools, binary/large, unwind, API routes, locks & web logic) passed');
 }

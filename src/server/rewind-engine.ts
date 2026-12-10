@@ -702,8 +702,9 @@ function applyReversePatchOps(absPath: string, ops: TranscriptOp[]): ReversePatc
     return { ok: false, reason: '修改文本超过 128 KB 已被截断且无精确快照，为防丢失代码已跳过' };
   }
 
-  // Enforce size and binary guard BEFORE reading file into memory
+  // Enforce size, binary, and lossless UTF-8 guard BEFORE reading/decoding file
   let rawBuf: Buffer | null = null;
+  let currentText = '';
   if (existsNow) {
     const lst = lstatSync(absPath);
     if (lst.isSymbolicLink() || !lst.isFile()) {
@@ -716,6 +717,10 @@ function applyReversePatchOps(absPath: string, ops: TranscriptOp[]): ReversePatc
     if (rawBuf.includes(0)) {
       return { ok: false, reason: '二进制文件无精确快照，拒绝文本反向补丁' };
     }
+    currentText = rawBuf.toString('utf-8');
+    if (!Buffer.from(currentText, 'utf-8').equals(rawBuf)) {
+      return { ok: false, reason: '非 UTF-8 编码文件且无精确快照，为防破坏原有字节已跳过反向补丁还原' };
+    }
   }
 
   if (ops.length === 1 && (firstOp.tool === 'write_file' || firstOp.tool === 'apply_edits_create') && !firstOp.overwrite && !firstOp.append) {
@@ -723,7 +728,6 @@ function applyReversePatchOps(absPath: string, ops: TranscriptOp[]): ReversePatc
       return { ok: false, reason: '写入操作尚未确认成功，为防误删已跳过' };
     }
     if (!existsNow || !rawBuf) return { ok: true, action: 'noop' };
-    const currentText = rawBuf.toString('utf-8');
     const normCur = currentText.replace(/\r\n/g, '\n');
     const normWritten = String(firstOp.content ?? '').replace(/\r\n/g, '\n');
     if (normCur !== normWritten) {
@@ -736,7 +740,7 @@ function applyReversePatchOps(absPath: string, ops: TranscriptOp[]): ReversePatc
     return { ok: false, reason: '文件当前已不存在，且无 PreToolUse 快照' };
   }
 
-  let text = rawBuf.toString('utf-8');
+  let text = currentText;
   const useCrlf = text.includes('\r\n');
 
   for (let i = ops.length - 1; i >= 0; i--) {
@@ -787,12 +791,12 @@ export async function resolveGitTopLevel(rootCanon: string): Promise<string> {
 }
 
 type GitPathStatusResult =
-  | { ok: true; found: boolean; xy: string; path: string; origPath: string }
+  | { ok: true; found: boolean; xy: string; xyList: string[]; path: string; origPath: string }
   | { ok: false; error: string };
 
 /**
- * Inspects exact Git porcelain status for `relPath` (including detecting staged new `A`,
- * untracked `??`, and renamed `R` entries with their original `oldPath`).
+ * Inspects exact Git porcelain status for `relPath` (collecting all entries for the path,
+ * including staged delete `D ` paired with untracked `??`, staged new `A`, and rename `R`).
  */
 async function inspectGitPathStatus(rootCanon: string, relPath: string): Promise<GitPathStatusResult> {
   try {
@@ -802,6 +806,9 @@ async function inspectGitPathStatus(rootCanon: string, relPath: string): Promise
       { cwd: rootCanon, maxBuffer: 4 * 1024 * 1024, timeout: 4000 },
     );
     const tokens = stdout.split('\0');
+    const xyList: string[] = [];
+    let primaryXy = '';
+    let primaryOrigPath = '';
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
       if (!tok || tok.length < 4) continue;
@@ -811,13 +818,27 @@ async function inspectGitPathStatus(rootCanon: string, relPath: string): Promise
         const origPath = (tokens[i + 1] || '').replace(/\\/g, '/');
         i++;
         if (pathA === relPath) {
-          return { ok: true, found: true, xy, path: pathA, origPath };
+          xyList.push(xy);
+          if (!primaryXy) {
+            primaryXy = xy;
+            primaryOrigPath = origPath;
+          }
         }
       } else if (pathA === relPath) {
-        return { ok: true, found: true, xy, path: pathA, origPath: '' };
+        xyList.push(xy);
+        if (!primaryXy) {
+          primaryXy = xy;
+        }
       }
     }
-    return { ok: true, found: false, xy: '', path: relPath, origPath: '' };
+    return {
+      ok: true,
+      found: xyList.length > 0,
+      xy: primaryXy,
+      xyList,
+      path: relPath,
+      origPath: primaryOrigPath,
+    };
   } catch (err: unknown) {
     return { ok: false, error: err instanceof Error ? err.message : 'git status 查询失败' };
   }
@@ -1256,10 +1277,17 @@ export async function rewindChanges({
       if (!statusRes.ok) {
         return { ok: false, error: statusRes.error || '无法检查 Git 文件状态' };
       }
-      if (statusRes.found && UNMERGED_GIT_XY.has(statusRes.xy)) {
+      if (statusRes.found && statusRes.xyList.some((xy) => UNMERGED_GIT_XY.has(xy))) {
         return {
           ok: false,
           error: '该文件处于 Git 合并冲突状态，请先使用 Git 解决冲突（如 git checkout --ours/--theirs），已拒绝自动撤回',
+        };
+      }
+      const hasUntrackedOrIntentAdd = statusRes.found && statusRes.xyList.some((xy) => xy === '??' || xy === ' A');
+      if (statusRes.found && statusRes.xyList.length > 1) {
+        return {
+          ok: false,
+          error: `路径 ${checked.relPath} 同时存在未跟踪新文件与暂存区变更（如暂存删除后保留本地副本），为防覆盖或破坏暂存区已拒绝自动撤回，请分别处理`,
         };
       }
 
@@ -1315,7 +1343,7 @@ export async function rewindChanges({
         if (headObj.status === 'error') {
           return { ok: false, error: headObj.error };
         }
-        if (statusRes.found && (statusRes.xy === '??' || statusRes.xy === ' A') && headObj.status === 'found') {
+        if (hasUntrackedOrIntentAdd && headObj.status === 'found') {
           return {
             ok: false,
             error: `路径 ${checked.relPath} 同时存在未跟踪新文件与 Git HEAD 历史记录（可能涉及重命名或暂存删除），为防覆盖或破坏暂存区已拒绝自动撤回，请分别处理`,

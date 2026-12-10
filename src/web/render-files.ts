@@ -3,7 +3,7 @@ import type {
   DiffFileCard,
   DiffScope,
 } from '../shared/types.ts';
-import { splitHunkIntoSections, type DiffSection } from '../shared/web-pure.ts';
+import { resolveCommentLineMeta, splitHunkIntoSections, type DiffSection } from '../shared/web-pure.ts';
 import {
   IS_MAC_UI,
   cardKey,
@@ -122,8 +122,8 @@ function renderExpandedDiff(scope: DiffScope, f: DiffFileCard, fileName: string,
 
       const linesHtml = sec.lines.map(({ line: l, lineIdx }) => {
         const targetLine = l.newLine ?? l.anchorNewLine ?? h.newStart;
+        const commentMeta = resolveCommentLineMeta(fileName, l, h.newStart);
         const sign = l.type === 'add' ? '+' : (l.type === 'del' ? '-' : ' ');
-        const lineLabel = `${fileName}:L${targetLine}`;
         const rowKey = `diff:${f.absPath}:${hunkIdx}:${lineIdx}`;
         const isCommenting = Boolean(state.commentTarget && state.commentTarget.rowKey === rowKey);
         const codeHtml = l.html !== undefined ? l.html : esc(l.text);
@@ -136,7 +136,7 @@ function renderExpandedDiff(scope: DiffScope, f: DiffFileCard, fileName: string,
           : (f.isDeleted ? t('deletedFileTip') : t('clickJumpLine', { line: targetLine }));
         return `<div class="diff-line ${l.type}" ${lineClickAttr} title="${esc(lineTip)}">
           <span class="diff-gutter">
-            <button class="gutter-comment" data-comment-row="${esc(rowKey)}" data-comment-file="${esc(f.absPath)}" data-comment-rel="${esc(f.path)}" data-comment-line="${targetLine}" data-comment-label="${esc(lineLabel)}" data-comment-code="${esc(l.text)}" title="${esc(t('addLineCommentTip'))}">+</button>
+            <button class="gutter-comment" data-comment-row="${esc(rowKey)}" data-comment-file="${esc(f.absPath)}" data-comment-rel="${esc(f.path)}" data-comment-line="${commentMeta.commentLine}" data-comment-line-ref="${esc(commentMeta.lineRef)}" data-comment-label="${esc(commentMeta.label)}" data-comment-code="${esc(l.text)}" title="${esc(t('addLineCommentTip'))}">+</button>
             <span class="ln">${l.newLine ?? ''}</span>
             <span class="sign">${sign}</span>
           </span>

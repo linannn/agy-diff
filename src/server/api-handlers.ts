@@ -52,7 +52,7 @@ export async function handleFileDiffRequest(
     return { status: 400, body: { ok: false, error: gitResult.error || '路径越界' } };
   }
 
-  if (scope === 'session' && convId && (!gitResult.ok || !gitResult.hunks?.length)) {
+  if (scope === 'session' && convId && (!gitResult.ok || (!gitResult.hunks?.length && !gitResult.hasGitDiff))) {
     const sessionDiff = await getSessionSingleFileDiff(convId, workspace, relPath, {
       full,
       fallbackCwd: anchor || workspace,

@@ -127,6 +127,7 @@ export interface SingleFileDiffResult extends FileDiffPayload {
   ok: boolean;
   path?: string;
   absPath?: string;
+  hasGitDiff?: boolean;
 }
 
 export interface DiffFileCard {

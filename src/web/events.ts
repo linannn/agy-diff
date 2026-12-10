@@ -509,6 +509,7 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
         absPath: commentFile,
         relPath: btn.getAttribute('data-comment-rel') || '',
         line: Number(btn.getAttribute('data-comment-line')) || 1,
+        lineRef: btn.getAttribute('data-comment-line-ref') || '',
         label: btn.getAttribute('data-comment-label') || '',
         codeLine: btn.getAttribute('data-comment-code') || '',
       };

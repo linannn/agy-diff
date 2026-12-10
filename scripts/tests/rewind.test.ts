@@ -918,5 +918,77 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal(flushedRec?.consumed, true, 'Pending consumed flag must flush to disk on next locked write');
   execFileSync('git', ['checkout', '--', 'service.ts'], { cwd: rwRepo, stdio: 'ignore' });
 
+  // D01 (20261209): Staged deletion (`D `) paired with an edited untracked local file (`??`) at the same path
+  // must collect all porcelain entries for that path and refuse rewind instead of overwriting local edits with HEAD.
+  const rmCachedFile = join(rwRepo, 'cached-config.json');
+  writeFileSync(rmCachedFile, '{"env":"head"}\n', 'utf-8');
+  execFileSync('git', ['add', 'cached-config.json'], { cwd: rwRepo });
+  execFileSync('git', ['commit', '-m', 'add cached-config'], { cwd: rwRepo, stdio: 'ignore' });
+  execFileSync('git', ['rm', '--cached', 'cached-config.json'], { cwd: rwRepo, stdio: 'ignore' });
+  const localConfigContent = '{"env":"local-secret"}\n';
+  writeFileSync(rmCachedFile, localConfigContent, 'utf-8');
+  try {
+    const revDual = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'cached-config.json' });
+    assert.equal(revDual.ok, false, 'Rewinding path with both staged delete (D ) and untracked (??) must be refused');
+    assert.equal(readFileSync(rmCachedFile, 'utf-8'), localConfigContent, 'Local untracked file must not be overwritten with HEAD');
+    const dualStatus = execFileSync('git', ['status', '--porcelain=v1', '-uall', '--', 'cached-config.json'], { cwd: rwRepo, encoding: 'utf-8' });
+    assert.ok(dualStatus.includes('D  cached-config.json') && dualStatus.includes('?? cached-config.json'), `Staged delete and untracked status must stay intact, got: ${dualStatus}`);
+  } finally {
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: rwRepo, stdio: 'ignore' });
+  }
+
+  // D02 (20261209): Without a PreToolUse snapshot, reverse-patch Turn rewind must verify lossless UTF-8 round-trip
+  // and skip non-UTF-8 files (e.g. Latin-1 0xE9) instead of corrupting untouched bytes into U+FFFD (EF BF BD).
+  const latin1File = join(rwRepo, 'i18n.properties');
+  const latin1Bytes = Buffer.concat([
+    Buffer.from('greeting=caf', 'ascii'),
+    Buffer.from([0xe9]),
+    Buffer.from('\nport=9090\n', 'ascii'),
+  ]);
+  writeFileSync(latin1File, latin1Bytes);
+  const latin1ConvId = '44444444-5555-6666-7777-888888888888';
+  const latin1LogsDir = join(tempAppData, 'brain', latin1ConvId, '.system_generated', 'logs');
+  mkdirSync(latin1LogsDir, { recursive: true });
+  writeFileSync(
+    join(latin1LogsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-09T10:00:00Z', content: 'Update port' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-09T10:00:01Z',
+        tool_calls: [
+          {
+            id: 'call_latin1_edit',
+            name: 'edit_file',
+            args: { Path: canonicalizePath(latin1File), Target: 'port=8080', Replacement: 'port=9090' },
+          },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'call_latin1_edit', content: 'Successfully edited i18n.properties' }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  try {
+    const latin1Rw = await rewindChanges({
+      workspace: rwRepo,
+      scope: 'turn',
+      conversationId: latin1ConvId,
+      turnNumber: 1,
+      relPath: 'i18n.properties',
+    });
+    assert.equal(latin1Rw.ok, false, 'Reverse-patch rewind on non-UTF-8 file without snapshot must skip/fail safely');
+    assert.ok(
+      (latin1Rw.skippedFiles || []).some((s) => s.reason.includes('UTF-8')) || Boolean(latin1Rw.error?.includes('UTF-8')),
+      `Expected non-UTF-8 skip reason, got: ${JSON.stringify(latin1Rw)}`,
+    );
+    assert.equal(
+      readFileSync(latin1File).equals(latin1Bytes),
+      true,
+      'Untouched Latin-1 byte 0xE9 must remain byte-for-byte intact (not corrupted to EF BF BD)',
+    );
+  } finally {
+    rmSync(latin1File, { force: true });
+  }
+
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }
