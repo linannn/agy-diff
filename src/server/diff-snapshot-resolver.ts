@@ -264,9 +264,14 @@ type StagedReadResult =
   | { status: 'unsupported' }
   | { status: 'error'; error: string };
 
-async function readStagedIndexBuffer(gitRoot: string, gitRel: string): Promise<StagedReadResult> {
+type StagedIndexLookupResult =
+  | { status: 'found'; mode: string; oid: string }
+  | { status: 'absent' }
+  | { status: 'unsupported' }
+  | { status: 'error'; error: string };
+
+async function lookupStagedIndexEntry(gitRoot: string, gitRel: string): Promise<StagedIndexLookupResult> {
   if (!gitRoot || !gitRel) return { status: 'unsupported' };
-  let blobOid = '';
   try {
     const { stdout } = await execFileAsync(
       'git',
@@ -290,11 +295,19 @@ async function readStagedIndexBuffer(gitRoot: string, gitRel: string): Promise<S
     if (matched[0].mode === '120000' || matched[0].mode === '160000') {
       return { status: 'unsupported' };
     }
-    blobOid = matched[0].oid;
+    return { status: 'found', mode: matched[0].mode, oid: matched[0].oid };
   } catch (err: unknown) {
     const e = err as { stderr?: string; message?: string };
     return { status: 'error', error: `读取 Git 暂存区状态失败: ${String(e?.stderr || e?.message || '未知错误').trim().slice(0, 140)}` };
   }
+}
+
+async function readStagedIndexBuffer(gitRoot: string, gitRel: string): Promise<StagedReadResult> {
+  const entry = await lookupStagedIndexEntry(gitRoot, gitRel);
+  if (entry.status !== 'found') {
+    return entry;
+  }
+  const blobOid = entry.oid;
 
   try {
     const { stdout } = await execFileAsync(
@@ -369,7 +382,36 @@ async function resolveGitBaseline({
   const worktreeMatchesHead = beforeExisted === disk.existed
     && (!beforeExisted || beforeBuf.equals(disk.buf));
 
+  const makeStagedDeletedSnapshot = (): ResolvedFileSnapshot => ({
+    ok: true,
+    repoRoot: baseRoot,
+    relPath: safeRel,
+    beforeRelPath,
+    absPath,
+    beforeExisted,
+    beforeBuf,
+    afterExisted: false,
+    afterBuf: Buffer.alloc(0),
+    canUseLiveRightFile: false,
+    scope: normScope,
+    turnNumber: null,
+    leftTag: 'HEAD',
+    rightTag: 'STAGED-DELETED',
+    source: 'git-staged',
+  });
+
   if (!worktreeMatchesHead) {
+    // Staged deletion (`git rm --cached`) with a modified local copy (e.g. newly `.gitignore`d config):
+    // keep external single-file & batch diffs aligned with `git diff HEAD` instead of leaking local edits.
+    if (gitRoot && beforeExisted && disk.existed && beforeRelPath === safeRel) {
+      const indexRes = await lookupStagedIndexEntry(gitRoot, safeRel);
+      if (indexRes.status === 'error') {
+        return { kind: 'error', error: indexRes.error };
+      }
+      if (indexRes.status === 'absent') {
+        return { kind: 'diff', snapshot: makeStagedDeletedSnapshot() };
+      }
+    }
     const snapshot: ResolvedFileSnapshot = {
       ok: true,
       repoRoot: baseRoot,
@@ -427,26 +469,7 @@ async function resolveGitBaseline({
       };
     }
     if (stagedRes.status === 'absent' && beforeExisted && disk.existed) {
-      return {
-        kind: 'diff',
-        snapshot: {
-          ok: true,
-          repoRoot: baseRoot,
-          relPath: safeRel,
-          beforeRelPath,
-          absPath,
-          beforeExisted,
-          beforeBuf,
-          afterExisted: false,
-          afterBuf: Buffer.alloc(0),
-          canUseLiveRightFile: false,
-          scope: normScope,
-          turnNumber: null,
-          leftTag: 'HEAD',
-          rightTag: 'STAGED-DELETED',
-          source: 'git-staged',
-        },
-      };
+      return { kind: 'diff', snapshot: makeStagedDeletedSnapshot() };
     }
   }
 

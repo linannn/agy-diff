@@ -307,11 +307,13 @@ function walkGeneric(node: Parser.SyntaxNode, lang: string, classStack: string[]
   if (
     type === 'function_declaration'
     || type === 'generator_function_declaration'
+    || type === 'function_signature'
     || type === 'method_definition'
     || type === 'method_declaration'
     || type === 'abstract_method_signature'
     || (type === 'method_signature' && (node.parent?.type === 'interface_body' || node.parent?.type === 'class_body'))
     || type === 'function_item'
+    || type === 'function_signature_item'
     || type === 'secondary_constructor'
   ) {
     const nameNode = node.childForFieldName('name')

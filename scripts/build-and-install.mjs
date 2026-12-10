@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -154,7 +154,30 @@ function copyPluginBundle(destDir, { cleanStaleScreenshots = false } = {}) {
   });
 }
 
+function assertSafeInstallTarget(destDir) {
+  let lst = null;
+  try {
+    lst = lstatSync(destDir);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return;
+    throw err;
+  }
+  if (lst.isSymbolicLink()) {
+    let target = '';
+    try {
+      target = readlinkSync(destDir);
+    } catch {
+      target = '(unknown)';
+    }
+    throw new Error(
+      `[install] Refusing to overwrite symlinked plugin directory: ${destDir} -> ${target}. `
+      + 'Remove the symlink first if you want to install a standalone copy.',
+    );
+  }
+}
+
 function installPlugin() {
+  assertSafeInstallTarget(PLUGIN_DIR);
   copyPluginBundle(PLUGIN_DIR, { cleanStaleScreenshots: true });
   console.log(`[install] installed plugin v${PKG_VERSION} to ${PLUGIN_DIR}`);
 }
@@ -178,8 +201,12 @@ function validatePlugin() {
 if (process.argv.includes('--validate')) {
   validatePlugin();
 } else {
+  const shouldInstall = process.argv.includes('--install');
+  if (shouldInstall) {
+    assertSafeInstallTarget(PLUGIN_DIR);
+  }
   await buildBundle();
-  if (process.argv.includes('--install')) {
+  if (shouldInstall) {
     installPlugin();
   }
 }

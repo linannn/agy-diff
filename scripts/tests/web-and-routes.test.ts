@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { register } from 'node:module';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { computeNonGitFilesSig, handleFileDiffRequest, handleRewindRequest } from '../../src/server/api-handlers.ts';
@@ -1416,6 +1417,183 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.deepEqual(addLine5, { commentLine: 5, lineRef: 'L5', label: 'app.ts:L5', isDeletedLine: false });
   const delNoOld = resolveCommentLineMeta('app.ts', { type: 'del', oldLine: null, newLine: null, anchorNewLine: 4 }, 1);
   assert.deepEqual(delNoOld, { commentLine: 4, lineRef: 'L4', label: 'app.ts:L4', isDeletedLine: false });
+
+  // 17z4. 20261210: install-plugin refuses to overwrite a symlinked plugin directory (protects dev checkouts)
+  const symlinkCheckout = join(tempRoot, 'dev-linked-checkout');
+  mkdirSync(join(symlinkCheckout, 'assets', 'screenshots'), { recursive: true });
+  writeFileSync(join(symlinkCheckout, 'README.md'), 'local uncommitted edit\n', 'utf-8');
+  writeFileSync(join(symlinkCheckout, 'assets', 'screenshots', 'local-preview.png'), 'preview-bytes', 'utf-8');
+  const fakeInstallHome = join(tempRoot, 'fake-install-home');
+  const fakePluginsDir = join(fakeInstallHome, '.gemini', 'config', 'plugins');
+  mkdirSync(fakePluginsDir, { recursive: true });
+  symlinkSync(
+    symlinkCheckout,
+    join(fakePluginsDir, 'agy-diff'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const installGuardRes = spawnSync(
+    process.execPath,
+    [join(REPO_ROOT, 'scripts', 'build-and-install.mjs'), '--install'],
+    {
+      cwd: REPO_ROOT,
+      env: { ...process.env, HOME: fakeInstallHome, USERPROFILE: fakeInstallHome },
+      encoding: 'utf-8',
+    },
+  );
+  assert.notEqual(installGuardRes.status, 0, 'install-plugin must fail when target plugin directory is a symlink');
+  assert.match(
+    `${installGuardRes.stderr || ''}\n${installGuardRes.stdout || ''}`,
+    /symlink/i,
+    'install-plugin error must explain symlink refusal',
+  );
+  assert.equal(readFileSync(join(symlinkCheckout, 'README.md'), 'utf-8'), 'local uncommitted edit\n');
+  assert.equal(existsSync(join(symlinkCheckout, 'assets', 'screenshots', 'local-preview.png')), true);
+
+  // 17z5. 20261210: Staged deletion (`git rm --cached`) + modified `.gitignore`d local copy must stay STAGED-DELETED
+  // in both single-file and batch external IDE snapshots (never leak local config into exported patch)
+  const stagedDelRepo = join(tempRoot, 'staged-delete-ignored-ide-repo');
+  initGitRepo(stagedDelRepo);
+  writeFileSync(join(stagedDelRepo, 'config.local'), 'committed-value\n', 'utf-8');
+  writeFileSync(join(stagedDelRepo, 'normal.txt'), 'v1\n', 'utf-8');
+  execFileSync('git', ['add', 'config.local', 'normal.txt'], { cwd: stagedDelRepo });
+  execFileSync('git', ['commit', '-m', 'track config.local and normal.txt'], { cwd: stagedDelRepo, stdio: 'ignore' });
+  execFileSync('git', ['rm', '--cached', '-q', 'config.local'], { cwd: stagedDelRepo });
+  writeFileSync(join(stagedDelRepo, '.gitignore'), 'config.local\n', 'utf-8');
+  writeFileSync(join(stagedDelRepo, 'config.local'), 'local-only-sample\n', 'utf-8');
+  writeFileSync(join(stagedDelRepo, 'normal.txt'), 'v2\n', 'utf-8');
+
+  const stagedDelSingle = await resolveScopedFileBeforeAfter({
+    workspace: stagedDelRepo,
+    relPath: 'config.local',
+    scope: 'git',
+  });
+  assert.equal(stagedDelSingle.ok, true);
+  if (stagedDelSingle.ok) {
+    assert.equal(stagedDelSingle.beforeExisted, true);
+    assert.equal(stagedDelSingle.beforeBuf.toString('utf-8'), 'committed-value\n');
+    assert.equal(stagedDelSingle.afterExisted, false, 'Staged-deleted ignored file must not use modified disk copy as right side');
+    assert.equal(stagedDelSingle.afterBuf.length, 0);
+    assert.equal(stagedDelSingle.canUseLiveRightFile, false);
+    assert.equal(stagedDelSingle.rightTag, 'STAGED-DELETED');
+    assert.equal(stagedDelSingle.source, 'git-staged');
+  }
+  const stagedDelBatch = await resolveAllScopedFilesBeforeAfter({
+    workspace: stagedDelRepo,
+    scope: 'git',
+    includePaths: ['config.local'],
+  });
+  assert.equal(stagedDelBatch.ok, true);
+  if (stagedDelBatch.ok) {
+    assert.equal(stagedDelBatch.files.length, 1);
+    assert.equal(stagedDelBatch.files[0].afterExisted, false);
+    assert.equal(stagedDelBatch.files[0].rightTag, 'STAGED-DELETED');
+    const bBefore = join(tempRoot, 'staged-del-patch-before');
+    const bAfter = join(tempRoot, 'staged-del-patch-after');
+    mkdirSync(bBefore, { recursive: true });
+    mkdirSync(bAfter, { recursive: true });
+    if (stagedDelBatch.files[0].beforeExisted) {
+      writeFileSync(join(bBefore, 'config.local'), stagedDelBatch.files[0].beforeBuf);
+    }
+    if (stagedDelBatch.files[0].afterExisted) {
+      writeFileSync(join(bAfter, 'config.local'), stagedDelBatch.files[0].afterBuf);
+    }
+    const patchRes = await runGitNoIndexDiff(bBefore, bAfter, stagedDelRepo);
+    assert.equal(patchRes.ok, true);
+    const patchText = normalizeNoIndexPatchHeaders(patchRes.stdout || '', bBefore, bAfter);
+    assert.ok(patchText.includes('-committed-value'), 'Exported batch patch must delete committed value');
+    assert.ok(!patchText.includes('local-only-sample'), 'Exported batch patch must NOT leak ignored local config');
+  }
+  const normalEdited = await resolveScopedFileBeforeAfter({
+    workspace: stagedDelRepo,
+    relPath: 'normal.txt',
+    scope: 'git',
+  });
+  assert.equal(normalEdited.ok, true);
+  if (normalEdited.ok) {
+    assert.equal(normalEdited.afterExisted, true);
+    assert.equal(normalEdited.afterBuf.toString('utf-8'), 'v2\n');
+    assert.equal(normalEdited.rightTag, 'WORKTREE');
+  }
+
+  // 17z6. 20261210: Deleting a `.gitignore`d session file in a Git repo invalidates `/api/diff` ETag on next poll
+  const pollRepo = join(tempRoot, 'poll-ignored-session-repo');
+  initGitRepo(pollRepo);
+  writeFileSync(join(pollRepo, '.gitignore'), 'config.local\n', 'utf-8');
+  execFileSync('git', ['add', '.gitignore'], { cwd: pollRepo });
+  execFileSync('git', ['commit', '-m', 'ignore config.local for poll'], { cwd: pollRepo, stdio: 'ignore' });
+  const pollConfig = join(pollRepo, 'config.local');
+  writeFileSync(pollConfig, 'port=9090\n', 'utf-8');
+  const pollConvId = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+  const pollLogsDir = join(tempAppData, 'brain', pollConvId, '.system_generated', 'logs');
+  mkdirSync(pollLogsDir, { recursive: true });
+  writeFileSync(
+    join(pollLogsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-10T11:00:00Z', content: 'Edit ignored config' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-10T11:00:01Z',
+        tool_calls: [
+          {
+            id: 'call_poll_ignored',
+            name: 'edit_file',
+            args: { Path: canonicalizePath(pollConfig), Target: 'port=8080', Replacement: 'port=9090' },
+          },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'call_poll_ignored', content: 'Successfully edited config.local' }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateTranscriptCache(pollConvId);
+
+  const g = globalThis as Record<string, unknown>;
+  if (!g.__AGY_TEST_SIDECAR_APP__) {
+    const stubMod = 'data:text/javascript,' + encodeURIComponent(
+      'export class Response { constructor(body, init) { this.body = body; this.init = init; } }\n'
+      + 'export class SidecarApp { constructor() { this.config = {}; this.routes = new Map(); globalThis.__AGY_TEST_SIDECAR_APP__ = this; } page() {} api(p, h) { this.routes.set(p, h); } run() {} }\n',
+    );
+    register('data:text/javascript,' + encodeURIComponent(
+      `export async function resolve(specifier, context, next) {\n`
+      + `  if (specifier === 'sidecar_sdk') return { url: ${JSON.stringify(stubMod)}, shortCircuit: true };\n`
+      + `  return next(specifier, context);\n`
+      + `}\n`,
+    ));
+    await import('../../src/server/main.ts');
+  }
+  const stubApp = g.__AGY_TEST_SIDECAR_APP__ as { routes: Map<string, (data: Record<string, unknown>) => Promise<Record<string, unknown>>> };
+  const apiDiffHandler = stubApp.routes.get('/api/diff');
+  assert.ok(apiDiffHandler, '/api/diff handler must be registered on SidecarApp');
+
+  const firstPoll = await apiDiffHandler({ workspace: pollRepo, conversationId: pollConvId });
+  assert.equal(firstPoll.unchanged, false);
+  const firstSessionFiles = ((firstPoll.sessionView as { files?: DiffFileCard[] } | undefined)?.files) || [];
+  const firstIgnoredCard = firstSessionFiles.find((f) => f.path === 'config.local');
+  assert.ok(firstIgnoredCard, 'First poll must include ignored session file config.local');
+  assert.equal(firstIgnoredCard.status, 'M');
+  assert.equal(firstIgnoredCard.isDeleted, false);
+
+  const warmPoll = await apiDiffHandler({ workspace: pollRepo, conversationId: pollConvId, etag: firstPoll.etag });
+  assert.equal(warmPoll.unchanged, true, 'Unmodified ignored session file must keep ETag stable on warm poll');
+  assert.equal(warmPoll.etag, firstPoll.etag);
+
+  rmSync(pollConfig);
+  const afterDeletePoll = await apiDiffHandler({ workspace: pollRepo, conversationId: pollConvId, etag: firstPoll.etag });
+  assert.equal(afterDeletePoll.unchanged, false, 'Deleting ignored session file must invalidate /api/diff ETag on next poll');
+  assert.notEqual(afterDeletePoll.etag, firstPoll.etag);
+  assert.notEqual(
+    (afterDeletePoll.turnView as { etag?: string } | undefined)?.etag,
+    (firstPoll.turnView as { etag?: string } | undefined)?.etag,
+    'Deleting ignored session file must also advance turnView.etag to reset frontend fileDiffCache',
+  );
+  const afterDeleteFiles = ((afterDeletePoll.sessionView as { files?: DiffFileCard[] } | undefined)?.files) || [];
+  const deletedIgnoredCard = afterDeleteFiles.find((f) => f.path === 'config.local');
+  assert.ok(deletedIgnoredCard);
+  assert.equal(deletedIgnoredCard.status, 'D');
+  assert.equal(deletedIgnoredCard.isDeleted, true);
+
+  const postDeleteWarmPoll = await apiDiffHandler({ workspace: pollRepo, conversationId: pollConvId, etag: afterDeletePoll.etag });
+  assert.equal(postDeleteWarmPoll.unchanged, true, 'Post-delete ETag must stabilize on subsequent poll');
 
   console.log('   ✓ Audit regressions (transcript errors/tools, binary/large, unwind, API routes, locks & web logic) passed');
 }

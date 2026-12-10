@@ -396,6 +396,85 @@ export const handlers = {
     hideNoise: false,
   });
   assert.ok(filteredOverload.some((f) => f.path === 'client.ts'), 'Filtering by method name "get" must include client.ts');
+
+  // 20261210: Editing ONLY TS top-level function overload, .d.ts declare function, or Rust trait required method
+  // must extract callable symbol names so method filtering still finds those files (and never match TS function_type)
+  const catalogFile = join(sigRepo, 'catalog.ts');
+  const apiDtsFile = join(sigRepo, 'api.d.ts');
+  const rustTraitFile = join(sigRepo, 'lib.rs');
+  writeFileSync(
+    catalogFile,
+    [
+      'export type Cb = (x: number) => void;',
+      'export function lookup(id: string): number;',
+      'export function lookup(id: number): number;',
+      'export function lookup(id: string | number): number {',
+      '  return typeof id === "number" ? id : id.length;',
+      '}',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  writeFileSync(apiDtsFile, 'export declare function connect(url: string): Promise<void>;\n', 'utf-8');
+  writeFileSync(
+    rustTraitFile,
+    [
+      'pub trait Loader {',
+      '    fn load(&self, path: &str) -> Result<String, ()>;',
+      '}',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  execFileSync('git', ['add', 'catalog.ts', 'api.d.ts', 'lib.rs'], { cwd: sigRepo });
+  execFileSync('git', ['commit', '-m', 'add ts and rust function signatures'], { cwd: sigRepo, stdio: 'ignore' });
+  writeFileSync(
+    catalogFile,
+    [
+      'export type Cb = (x: string) => void;',
+      'export function lookup(id: string | null): number;',
+      'export function lookup(id: number): number;',
+      'export function lookup(id: string | number | null): number {',
+      '  return typeof id === "number" ? id : (id ? id.length : 0);',
+      '}',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  writeFileSync(apiDtsFile, 'export declare function connect(url: string, timeoutMs?: number): Promise<void>;\n', 'utf-8');
+  writeFileSync(
+    rustTraitFile,
+    [
+      'pub trait Loader {',
+      '    fn load(&self, path: &str, strict: bool) -> Result<String, ()>;',
+      '}',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  const sigOnlyOverview = await analyzeWorkspaceDiff(sigRepo);
+  const catalogCard = sigOnlyOverview.files?.find((f) => f.path === 'catalog.ts');
+  const apiDtsCard = sigOnlyOverview.files?.find((f) => f.path === 'api.d.ts');
+  const rustTraitCard = sigOnlyOverview.files?.find((f) => f.path === 'lib.rs');
+  assert.ok(catalogCard?.methods?.some((m) => m.name === 'lookup'), `catalog.ts must extract lookup, got: ${JSON.stringify(catalogCard?.methods)}`);
+  assert.ok(!catalogCard?.methods?.some((m) => m.name === 'Cb'), 'TS type alias function_type must not be misclassified as a function symbol');
+  assert.ok(apiDtsCard?.methods?.some((m) => m.name === 'connect'), `api.d.ts must extract connect, got: ${JSON.stringify(apiDtsCard?.methods)}`);
+  assert.ok(
+    rustTraitCard?.methods?.some((m) => m.name === 'load' && m.className === 'Loader'),
+    `lib.rs must extract Loader.load, got: ${JSON.stringify(rustTraitCard?.methods)}`,
+  );
+  for (const [query, expectedPath] of [
+    ['lookup', 'catalog.ts'],
+    ['connect', 'api.d.ts'],
+    ['load', 'lib.rs'],
+  ] as const) {
+    const matched = filterFileCards(sigOnlyOverview.files || [], {
+      scope: 'git',
+      filterQuery: query,
+      hideNoise: false,
+    });
+    assert.ok(matched.some((f) => f.path === expectedPath), `Filtering by "${query}" must include ${expectedPath}`);
+  }
   console.log('   ✓ Signature-line & deletion-boundary annotation passed');
 
   console.log('5. Testing Shiki dual-theme highlighting & multi-line comment isolation...');

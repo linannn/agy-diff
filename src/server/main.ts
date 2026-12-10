@@ -166,10 +166,10 @@ app.api('/api/diff', async (data): Promise<ApiDiffResponse> => {
     .map((t) => `${t.projectGroupId || ''}:${t.root}:${t.branch}:${t.sessionCount}:${t.dirtyCount}`)
     .join(';');
   const rewindInfo = getRewindInfo(convId, repoForSig, { fallbackCwd: anchorWs });
-  const nonGitFsSig = !diff.isGitRepo && agentTouchedSet.size > 0
+  const sessionFsSig = agentTouchedSet.size > 0
     ? computeNonGitFilesSig(agentTouchedSet, repoForSig)
     : '';
-  const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}|ng=${nonGitFsSig}`;
+  const turnSig = `${convInfo.etag}|t=${turnParam || 'latest'}|rw=${rewindInfo.etag}|ng=${sessionFsSig}`;
   const combinedEtag = `${diff.etag || 'none'}|${repoForSig}|${targetsSig}|${ideSig}|${openedByIdeSig}|${prefs.defaultMode}|${prefs.jetbrainsProjectArg}|${prefs.uiLang || 'auto'}|${prefs.maxStorageMb || 64}|${prefs.workspaceIde?.[repoForSig] || ''}|${turnSig}`;
 
   if (clientEtag && (diff.unchanged || !diff.isGitRepo) && clientEtag === combinedEtag) {
@@ -261,8 +261,8 @@ app.api('/api/diff', async (data): Promise<ApiDiffResponse> => {
     savedIde,
     prefs,
     diff: fullDiff,
-    turnView: (!fullDiff.isGitRepo && nonGitFsSig)
-      ? { ...turnView, etag: `${turnView.etag || 'none'}:ng=${nonGitFsSig}` }
+    turnView: sessionFsSig
+      ? { ...turnView, etag: `${turnView.etag || 'none'}:ng=${sessionFsSig}` }
       : turnView,
     rewindInfo,
     sessionView: {
