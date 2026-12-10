@@ -322,6 +322,20 @@ async function readStagedIndexBuffer(gitRoot: string, gitRel: string): Promise<S
   }
 }
 
+async function hasGitPathStatus(gitRoot: string, gitRel: string): Promise<boolean | null> {
+  if (!gitRoot || !gitRel) return null;
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['--no-optional-locks', '--literal-pathspecs', '-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '-uall', '--', gitRel],
+      { cwd: gitRoot, encoding: 'utf-8', maxBuffer: 256 * 1024, timeout: 3000 },
+    );
+    return stdout.length > 0;
+  } catch {
+    return null;
+  }
+}
+
 type GitBaselineResult =
   | { kind: 'error'; error: string }
   | { kind: 'missing' }
@@ -356,26 +370,32 @@ async function resolveGitBaseline({
     && (!beforeExisted || beforeBuf.equals(disk.buf));
 
   if (!worktreeMatchesHead) {
-    return {
-      kind: 'diff',
-      snapshot: {
-        ok: true,
-        repoRoot: baseRoot,
-        relPath: safeRel,
-        beforeRelPath,
-        absPath,
-        beforeExisted,
-        beforeBuf,
-        afterExisted: disk.existed,
-        afterBuf: disk.buf,
-        canUseLiveRightFile: disk.existed,
-        scope: normScope,
-        turnNumber: null,
-        leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
-        rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
-        source: 'git-head',
-      },
+    const snapshot: ResolvedFileSnapshot = {
+      ok: true,
+      repoRoot: baseRoot,
+      relPath: safeRel,
+      beforeRelPath,
+      absPath,
+      beforeExisted,
+      beforeBuf,
+      afterExisted: disk.existed,
+      afterBuf: disk.buf,
+      canUseLiveRightFile: disk.existed,
+      scope: normScope,
+      turnNumber: null,
+      leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
+      rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
+      source: 'git-head',
     };
+    // In session scope, distinguish `.gitignore`d local files (not reported by Git status -> fall back
+    // to session snapshot/reverse-patch) from actual Git untracked new files (`??`).
+    if (normScope === 'session' && gitRoot && !beforeExisted && disk.existed) {
+      const inGitStatus = await hasGitPathStatus(gitRoot, safeRel);
+      if (inGitStatus === false) {
+        return { kind: 'clean', snapshot };
+      }
+    }
+    return { kind: 'diff', snapshot };
   }
 
   // Working-tree matches HEAD (`MM` net-zero, `AD` staged-then-deleted, or clean file): check staged index
@@ -434,26 +454,33 @@ async function resolveGitBaseline({
     return { kind: 'missing' };
   }
 
-  return {
-    kind: 'clean',
-    snapshot: {
-      ok: true,
-      repoRoot: baseRoot,
-      relPath: safeRel,
-      beforeRelPath,
-      absPath,
-      beforeExisted,
-      beforeBuf,
-      afterExisted: disk.existed,
-      afterBuf: disk.buf,
-      canUseLiveRightFile: disk.existed,
-      scope: normScope,
-      turnNumber: null,
-      leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
-      rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
-      source: 'git-head',
-    },
+  const cleanSnapshot: ResolvedFileSnapshot = {
+    ok: true,
+    repoRoot: baseRoot,
+    relPath: safeRel,
+    beforeRelPath,
+    absPath,
+    beforeExisted,
+    beforeBuf,
+    afterExisted: disk.existed,
+    afterBuf: disk.buf,
+    canUseLiveRightFile: disk.existed,
+    scope: normScope,
+    turnNumber: null,
+    leftTag: beforeExisted ? 'HEAD' : 'EMPTY',
+    rightTag: disk.existed ? 'WORKTREE' : 'DELETED',
+    source: 'git-head',
   };
+  // In session scope, mode-only Git changes (e.g. 100644 -> 100755) have identical text bytes to HEAD
+  // yet are active Git changes: return `diff` with identical left/right buffers instead of falling back
+  // to old committed session history.
+  if (normScope === 'session' && gitRoot && beforeExisted && disk.existed) {
+    const inGitStatus = await hasGitPathStatus(gitRoot, safeRel);
+    if (inGitStatus === true) {
+      return { kind: 'diff', snapshot: cleanSnapshot };
+    }
+  }
+  return { kind: 'clean', snapshot: cleanSnapshot };
 }
 
 function readCheckpointState(ckpt: RewindCheckpointEntry | null | undefined): { existed: boolean; buf: Buffer } | null {

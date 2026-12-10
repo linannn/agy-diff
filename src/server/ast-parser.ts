@@ -310,7 +310,7 @@ function walkGeneric(node: Parser.SyntaxNode, lang: string, classStack: string[]
     || type === 'method_definition'
     || type === 'method_declaration'
     || type === 'abstract_method_signature'
-    || (type === 'method_signature' && node.parent?.type === 'interface_body')
+    || (type === 'method_signature' && (node.parent?.type === 'interface_body' || node.parent?.type === 'class_body'))
     || type === 'function_item'
     || type === 'secondary_constructor'
   ) {

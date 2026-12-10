@@ -1277,17 +1277,26 @@ export async function rewindChanges({
       if (!statusRes.ok) {
         return { ok: false, error: statusRes.error || '无法检查 Git 文件状态' };
       }
-      if (statusRes.found && statusRes.xyList.some((xy) => UNMERGED_GIT_XY.has(xy))) {
+      if (!statusRes.found) {
+        return {
+          ok: false,
+          error: '该文件当前没有未提交的 Git 变更，无需按 Git HEAD 撤回（如需撤回历史改动，请切到「本轮改动」按轮次回滚）',
+        };
+      }
+      if (statusRes.xyList.some((xy) => UNMERGED_GIT_XY.has(xy))) {
         return {
           ok: false,
           error: '该文件处于 Git 合并冲突状态，请先使用 Git 解决冲突（如 git checkout --ours/--theirs），已拒绝自动撤回',
         };
       }
-      const hasUntrackedOrIntentAdd = statusRes.found && statusRes.xyList.some((xy) => xy === '??' || xy === ' A');
-      if (statusRes.found && statusRes.xyList.length > 1) {
+      const hasUntrackedOrIntentAdd = statusRes.xyList.some((xy) => xy === '??' || xy === ' A');
+      const hasStagedDeleteWithLocalFile = checked.exists && statusRes.xyList.some((xy) => xy[0] === 'D');
+      if (statusRes.xyList.length > 1 || hasStagedDeleteWithLocalFile) {
         return {
           ok: false,
-          error: `路径 ${checked.relPath} 同时存在未跟踪新文件与暂存区变更（如暂存删除后保留本地副本），为防覆盖或破坏暂存区已拒绝自动撤回，请分别处理`,
+          error: hasStagedDeleteWithLocalFile
+            ? `路径 ${checked.relPath} 已暂存删除但磁盘上仍存在本地副本（如 git rm --cached 或已加入 .gitignore），为防覆盖本地文件已拒绝自动恢复，请手动处理`
+            : `路径 ${checked.relPath} 同时存在未跟踪新文件与暂存区变更（如暂存删除后保留本地副本），为防覆盖或破坏暂存区已拒绝自动撤回，请分别处理`,
         };
       }
 

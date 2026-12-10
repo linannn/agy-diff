@@ -990,5 +990,48 @@ export async function run(ctx: TestContext): Promise<void> {
     rmSync(latin1File, { force: true });
   }
 
+  // D1 (20261210): Staged delete (`D `) for a `.gitignore`d local file only emits `D ` (no `??`).
+  // Rewind MUST refuse to overwrite the existing local copy with HEAD, while still restoring truly deleted files.
+  const gitignorePath = join(rwRepo, '.gitignore');
+  const ignoredConf = join(rwRepo, 'config.local');
+  writeFileSync(ignoredConf, 'tracked=v1\n', 'utf-8');
+  execFileSync('git', ['add', 'config.local'], { cwd: rwRepo });
+  execFileSync('git', ['commit', '-m', 'add tracked config.local'], { cwd: rwRepo, stdio: 'ignore' });
+  writeFileSync(gitignorePath, 'config.local\n', 'utf-8');
+  execFileSync('git', ['rm', '--cached', 'config.local'], { cwd: rwRepo, stdio: 'ignore' });
+  writeFileSync(ignoredConf, 'local=v2\n', 'utf-8');
+  try {
+    const ignoredStatus = execFileSync('git', ['status', '--porcelain=v1', '-uall', '--', 'config.local'], { cwd: rwRepo, encoding: 'utf-8' });
+    assert.equal(ignoredStatus.trim(), 'D  config.local', 'Ignored local copy after git rm --cached should emit only staged delete `D `');
+    const blockedIgnoredRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'config.local' });
+    assert.equal(blockedIgnoredRw.ok, false, 'Rewinding staged-deleted file with existing ignored local copy must be refused');
+    assert.equal(readFileSync(ignoredConf, 'utf-8'), 'local=v2\n', 'Existing ignored local copy must NOT be overwritten with HEAD');
+    const afterBlockedStatus = execFileSync('git', ['status', '--porcelain=v1', '-uall', '--', 'config.local'], { cwd: rwRepo, encoding: 'utf-8' });
+    assert.equal(afterBlockedStatus.trim(), 'D  config.local', 'Staged delete status must remain intact after refusal');
+
+    // Once the local file is actually gone from disk, restoring staged delete from HEAD still works
+    rmSync(ignoredConf);
+    const restoredDeletedRw = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'config.local' });
+    assert.equal(restoredDeletedRw.ok, true, `Truly deleted staged-delete file must still restore: ${restoredDeletedRw.error}`);
+    assert.equal(readFileSync(ignoredConf, 'utf-8'), 'tracked=v1\n');
+    const cleanAfterRestore = execFileSync('git', ['status', '--porcelain=v1', '-uall', '--', 'config.local'], { cwd: rwRepo, encoding: 'utf-8' }).trim();
+    assert.equal(cleanAfterRestore, '');
+  } finally {
+    execFileSync('git', ['reset', '--hard', 'HEAD'], { cwd: rwRepo, stdio: 'ignore' });
+    rmSync(gitignorePath, { force: true });
+  }
+
+  // D3 (20261210): Rewinding a clean committed file in session/git scope must refuse as a no-op
+  // instead of rewriting identical HEAD bytes and replacing the previous real Undo entry.
+  writeFileSync(rwExisting, 'export function compute(x: number) {\n  return x + 123;\n}\n', 'utf-8');
+  const realRwForUndo = await rewindChanges({ workspace: rwRepo, scope: 'git', relPath: 'service.ts' });
+  assert.equal(realRwForUndo.ok, true, `Setup rewind for D3 failed: ${realRwForUndo.error}`);
+  const prevUndoId = getRewindInfo('', rwRepo).lastUndo?.undoId;
+  assert.equal(prevUndoId, realRwForUndo.undoId, 'Last Undo must point to the real rewind');
+  const cleanSessionRw = await rewindChanges({ workspace: rwRepo, scope: 'session', relPath: 'important.ts' });
+  assert.equal(cleanSessionRw.ok, false, 'Rewinding a clean committed file must fail cleanly instead of succeeding as a no-op');
+  assert.ok(cleanSessionRw.error?.includes('没有未提交的 Git 变更'), `Expected clean-file error, got: ${cleanSessionRw.error}`);
+  assert.equal(getRewindInfo('', rwRepo).lastUndo?.undoId, prevUndoId, 'Clean-file rewind attempt must NOT clobber the previous real Undo');
+
   console.log('   ✓ Rewind Time-Machine, parallel hooks, reverse-patch, rename/staged Git, symlink & non-Git guards passed');
 }

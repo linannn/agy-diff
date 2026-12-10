@@ -4,6 +4,7 @@ import type {
   SavePrefsResult,
   ScopeSelection,
 } from '../shared/types.ts';
+import { canRewindFileCard } from '../shared/web-pure.ts';
 import {
   CUSTOM_IDE_PRESETS,
   apiPost,
@@ -481,7 +482,7 @@ export function bindDelegatedEvents(rootEl: HTMLElement, actions: DelegatedEvent
       closeOpenFileMenuInPlace();
       if (state.loading) return;
       const f = runtime.renderCtx.fileByPath.get(rewindFilePath);
-      if (!f) return;
+      if (!f || !canRewindFileCard(runtime.renderCtx.scopeInfo.scope, f)) return;
       if (state.rewindConfirm && state.rewindConfirm.relPath === rewindFilePath) {
         state.rewindConfirm = null;
       } else {

@@ -181,3 +181,10 @@ export function resolveCommentLineMeta(
     isDeletedLine,
   };
 }
+
+export function canRewindFileCard(
+  scope: DiffScope,
+  file: Pick<DiffFileCard, 'committedFallback'>,
+): boolean {
+  return !(scope === 'session' && Boolean(file.committedFallback));
+}

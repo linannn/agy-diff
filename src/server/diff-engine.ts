@@ -941,36 +941,49 @@ export async function getSingleFileDiff(
         hunks = info?.hunks || [];
       }
     } else if (existsSync(absPath)) {
-      hasGitDiff = true;
       try {
         const lst = lstatSync(absPath);
         if (lst.isSymbolicLink() || !lst.isFile()) {
           return { ok: false, error: '目标不是普通文件' };
         }
-        if (lst.size > 512 * 1024) {
-          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '文件过大（>512KB），建议直接在外部 IDE 打开查看', reasonCode: 'fileTooLarge', hasGitDiff: true };
+        // Only treat untracked files actually reported by Git status as Git new files;
+        // `.gitignore`d files stay empty here so session view falls back to session edit history.
+        const untrackedStatus = await runGit(repoRoot, [
+          '--no-optional-locks',
+          'status',
+          '--porcelain=v1',
+          '-z',
+          '-uall',
+          '--',
+          safeRel,
+        ]);
+        if (!untrackedStatus.ok || untrackedStatus.stdout.length > 0) {
+          hasGitDiff = true;
+          if (lst.size > 512 * 1024) {
+            return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '文件过大（>512KB），建议直接在外部 IDE 打开查看', reasonCode: 'fileTooLarge', hasGitDiff: true };
+          }
+          const content = readFileSync(absPath, 'utf-8');
+          if (content.includes('\0')) {
+            return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '二进制文件，无法文本预览', reasonCode: 'binaryFile', hasGitDiff: true };
+          }
+          const allLines = splitTextLines(content);
+          hunks = allLines.length > 0
+            ? [
+                {
+                  header: `@@ -0,0 +1,${allLines.length} @@ (新文件)`,
+                  context: 'new file',
+                  oldStart: 0,
+                  newStart: 1,
+                  lines: allLines.map((text, idx) => ({
+                    type: 'add',
+                    oldLine: null,
+                    newLine: idx + 1,
+                    text,
+                  })),
+                },
+              ]
+            : [];
         }
-        const content = readFileSync(absPath, 'utf-8');
-        if (content.includes('\0')) {
-          return { ok: true, path: safeRel, hunks: [], totalLines: 0, truncated: true, omittedLines: 0, reason: '二进制文件，无法文本预览', reasonCode: 'binaryFile', hasGitDiff: true };
-        }
-        const allLines = splitTextLines(content);
-        hunks = allLines.length > 0
-          ? [
-              {
-                header: `@@ -0,0 +1,${allLines.length} @@ (新文件)`,
-                context: 'new file',
-                oldStart: 0,
-                newStart: 1,
-                lines: allLines.map((text, idx) => ({
-                  type: 'add',
-                  oldLine: null,
-                  newLine: idx + 1,
-                  text,
-                })),
-              },
-            ]
-          : [];
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : '读取文件失败' };
       }

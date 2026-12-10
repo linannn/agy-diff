@@ -9,6 +9,7 @@ import { openDiffInIde } from '../../src/server/ide-diff-launcher.ts';
 import { buildWindowsCmdInvocation, jumpToIde, tokenizeCommand } from '../../src/server/ide-manager.ts';
 import { canonicalizePath, resolvePathInsideRoot } from '../../src/server/path-safety.ts';
 import { savePrefs } from '../../src/server/prefs-store.ts';
+import { filterFileCards } from '../../src/shared/web-pure.ts';
 import type { TestContext } from './harness.ts';
 
 export async function run(ctx: TestContext): Promise<void> {
@@ -29,8 +30,14 @@ export const UserCard = React.memo(React.forwardRef(({ id }: { id: string }, ref
   return <div ref={ref}>{id}</div>;
 }));
 export class ApiClient {
+  get(id: string): string;
+  get(id: number): number;
+  get(id: string | number): string | number { return id; }
   onError = (err: Error) => err.message;
   async fetchUser(id: string) { return id; }
+}
+export declare class AmbientClient {
+  ping(): void;
 }
 export function* idStream() { yield 1; }
 export const handlers = {
@@ -46,6 +53,8 @@ export const handlers = {
   assert.ok(tsxAst.symbols.some((s) => s.kind === 'class' && s.name === 'Store'), 'interface_declaration must be detected');
   assert.ok(tsxAst.symbols.some((s) => s.kind === 'method' && s.fullName === 'Store.save' && s.params.includes('item: string')), 'interface method_signature must be extracted');
   assert.equal(tsxAst.symbols.some((s) => s.name === 'onDone'), false, 'Inline callback object_type method_signature must not be extracted as a top-level symbol');
+  assert.equal(tsxAst.symbols.filter((s) => s.fullName === 'ApiClient.get').length, 3, 'Class overload method_signatures plus implementation must all be extracted');
+  assert.ok(tsxAst.symbols.some((s) => s.kind === 'method' && s.fullName === 'AmbientClient.ping'), 'Ambient declare class method_signature must be extracted');
   assert.ok(tsxAst.symbols.some((s) => s.name === 'UserCard'));
   assert.ok(tsxAst.symbols.some((s) => s.fullName === 'ApiClient.onError'));
   assert.ok(tsxAst.symbols.some((s) => s.fullName === 'ApiClient.fetchUser'));
@@ -340,6 +349,53 @@ export const handlers = {
   const svcCard = svcOverview.files?.find((f) => f.path === 'Service.java');
   assert.ok(svcCard?.methods);
   assert.ok(!svcCard.methods.some((m) => m.name === 'methodB'), 'Pure deletion of methodA must not attribute to untouched methodB');
+
+  // D4 (20261210): Editing ONLY a TypeScript class overload signature must attribute to `Client.get` and match method filter `get`
+  const overloadFile = join(sigRepo, 'client.ts');
+  writeFileSync(
+    overloadFile,
+    [
+      'export class Client {',
+      '  get(id: string): string;',
+      '  get(id: number): number;',
+      '  get(id: string | number): string | number {',
+      '    return id;',
+      '  }',
+      '}',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  execFileSync('git', ['add', 'client.ts'], { cwd: sigRepo });
+  execFileSync('git', ['commit', '-m', 'add ts overload class'], { cwd: sigRepo, stdio: 'ignore' });
+  // Change ONLY the first overload signature line while keeping implementation untouched
+  writeFileSync(
+    overloadFile,
+    [
+      'export class Client {',
+      '  get(id: string | null): string;',
+      '  get(id: number): number;',
+      '  get(id: string | number): string | number {',
+      '    return id;',
+      '  }',
+      '}',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  const overloadOverview = await analyzeWorkspaceDiff(sigRepo);
+  const overloadCard = overloadOverview.files?.find((f) => f.path === 'client.ts');
+  assert.ok(overloadCard, 'client.ts must appear in workspace diff');
+  assert.ok(
+    (overloadCard.methods || []).some((m) => m.name === 'get' && m.className === 'Client'),
+    `Editing TS class overload signature must extract Client.get, got: ${JSON.stringify(overloadCard.methods)}`,
+  );
+  const filteredOverload = filterFileCards(overloadOverview.files || [], {
+    scope: 'git',
+    filterQuery: 'get',
+    hideNoise: false,
+  });
+  assert.ok(filteredOverload.some((f) => f.path === 'client.ts'), 'Filtering by method name "get" must include client.ts');
   console.log('   ✓ Signature-line & deletion-boundary annotation passed');
 
   console.log('5. Testing Shiki dual-theme highlighting & multi-line comment isolation...');

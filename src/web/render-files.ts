@@ -3,7 +3,12 @@ import type {
   DiffFileCard,
   DiffScope,
 } from '../shared/types.ts';
-import { resolveCommentLineMeta, splitHunkIntoSections, type DiffSection } from '../shared/web-pure.ts';
+import {
+  canRewindFileCard,
+  resolveCommentLineMeta,
+  splitHunkIntoSections,
+  type DiffSection,
+} from '../shared/web-pure.ts';
 import {
   IS_MAC_UI,
   cardKey,
@@ -196,6 +201,7 @@ function renderDiffView(scopeInfo: ActiveScopeInfo, files: DiffFileCard[], selec
     const shortDir = compactDir(dir);
     const badge = formatStatusBadge(f.status);
 
+    const canRewindFile = canRewindFileCard(scopeInfo.scope, f);
     const statusStr = String(f.status || 'M').trim();
     const isNewForGitRewind = !f.committedFallback && (statusStr === '??' || statusStr === 'A' || statusStr.startsWith('A'));
     const isRenamedForGitRewind = statusStr.includes('R');
@@ -204,8 +210,10 @@ function renderDiffView(scopeInfo: ActiveScopeInfo, files: DiffFileCard[], selec
       : (isNewForGitRewind
           ? t('rewindFileTipNew')
           : (isRenamedForGitRewind ? t('rewindFileTipRename') : t('rewindFileTipHead')));
-    const isRewindConfirming = Boolean(state.rewindConfirm && state.rewindConfirm.relPath === f.path);
-    const isMenuOpen = state.openMenuPath === f.path;
+    const isRewindConfirming = Boolean(canRewindFile && state.rewindConfirm && state.rewindConfirm.relPath === f.path);
+    const showPreviewInAgy = !f.isDeleted;
+    const hasMenuItems = showPreviewInAgy || canRewindFile;
+    const isMenuOpen = hasMenuItems && state.openMenuPath === f.path;
 
     const openFileBtnHtml = !f.isDeleted
       ? `<button class="file-btn primary" data-jump-file="${esc(f.absPath)}" data-jump-line="${f.firstChangedLine}" title="${esc(t('openBtnTitle', { ide: selectedIdeObj?.name || 'IDE' }))}">${ICON_OPEN}<span>${esc(t('openBtn'))}</span></button>`
@@ -215,13 +223,15 @@ function renderDiffView(scopeInfo: ActiveScopeInfo, files: DiffFileCard[], selec
       ? `<button class="file-btn" data-ide-diff-rel="${esc(f.path)}" data-ide-diff-old="${esc(f.oldPath || '')}" title="${esc(f.isDeleted ? t('ideDiffDeletedTitle', { ide: selectedIdeObj.name }) : t('ideDiffBtnTitle', { ide: selectedIdeObj.name }))}">${ICON_DIFF}<span>Diff</span></button>`
       : '';
 
-    const menuHtml = `<div class="file-menu-wrap">
+    const menuHtml = hasMenuItems
+      ? `<div class="file-menu-wrap">
       <button class="file-btn file-btn-more ${isMenuOpen ? 'active' : ''}" data-file-menu="${esc(f.path)}" aria-expanded="${isMenuOpen ? 'true' : 'false'}" title="${esc(t('moreActionsTitle'))}">${ICON_MORE}</button>
       ${isMenuOpen ? `<div class="file-menu-popover">
-        ${!f.isDeleted ? `<button class="file-menu-item" data-agy-file="${esc(f.absPath)}" title="${esc(t('previewBtnTitle'))}">${ICON_PREVIEW}<span>${esc(t('menuPreviewAgy'))}</span></button>` : ''}
-        <button class="file-menu-item warn" data-rewind-file="${esc(f.path)}" title="${esc(rewindTip)}">${ICON_REVERT}<span>${esc(f.isDeleted ? t('menuRestoreFile') : t('menuRevertFile'))}</span></button>
+        ${showPreviewInAgy ? `<button class="file-menu-item" data-agy-file="${esc(f.absPath)}" title="${esc(t('previewBtnTitle'))}">${ICON_PREVIEW}<span>${esc(t('menuPreviewAgy'))}</span></button>` : ''}
+        ${canRewindFile ? `<button class="file-menu-item warn" data-rewind-file="${esc(f.path)}" title="${esc(rewindTip)}">${ICON_REVERT}<span>${esc(f.isDeleted ? t('menuRestoreFile') : t('menuRevertFile'))}</span></button>` : ''}
       </div>` : ''}
-    </div>`;
+    </div>`
+      : '';
 
     const headRightHtml = f.isDeleted
       ? `<span class="muted-badge">${esc(t('deletedBadge'))}</span>

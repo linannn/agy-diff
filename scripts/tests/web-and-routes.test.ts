@@ -25,6 +25,7 @@ import {
 } from '../../src/server/transcript-tracker.ts';
 import type { DiffFileCard, DiffHunk } from '../../src/shared/types.ts';
 import {
+  canRewindFileCard,
   computeActiveTurnNumber,
   filterFileCards,
   makeCardKey,
@@ -1295,7 +1296,7 @@ export async function run(ctx: TestContext): Promise<void> {
     'utf-8',
   );
   invalidateTranscriptCache(modeConvId);
-  // While Git is completely clean, session detail SHOULD fall back to committed history
+  // While Git is completely clean, session detail & external IDE snapshot SHOULD fall back to committed history
   const cleanSessionDiff = await handleFileDiffRequest({
     scope: 'session',
     workspace: modeRepo,
@@ -1305,6 +1306,15 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal(cleanSessionDiff.status, 200);
   assert.equal(cleanSessionDiff.body.ok, true);
   assert.ok((cleanSessionDiff.body.hunks?.length || 0) > 0, 'Clean committed session file must still fall back to session history');
+  const cleanIdeSnap = await resolveScopedFileBeforeAfter({
+    workspace: modeRepo,
+    relPath: 'deploy.sh',
+    scope: 'session',
+    conversationId: modeConvId,
+  });
+  assert.equal(cleanIdeSnap.ok, true);
+  assert.ok(cleanIdeSnap.beforeBuf.toString('utf-8').includes('echo v1'), 'Clean committed session IDE snapshot must fall back to session before');
+  assert.ok(cleanIdeSnap.afterBuf.toString('utf-8').includes('echo v2'));
 
   // Now apply a mode-only change (staged via update-index for cross-platform, plus chmod on POSIX)
   if (process.platform !== 'win32') {
@@ -1322,6 +1332,80 @@ export async function run(ctx: TestContext): Promise<void> {
   assert.equal(modeOnlySessionDiff.body.ok, true);
   assert.equal(modeOnlySessionDiff.body.hasGitDiff, true, 'Mode-only Git change must report hasGitDiff=true');
   assert.equal(modeOnlySessionDiff.body.hunks?.length || 0, 0, 'Mode-only Git change must NOT fall back to old committed session hunks');
+  const modeOnlyIdeSnap = await resolveScopedFileBeforeAfter({
+    workspace: modeRepo,
+    relPath: 'deploy.sh',
+    scope: 'session',
+    conversationId: modeConvId,
+  });
+  assert.equal(modeOnlyIdeSnap.ok, true);
+  assert.equal(modeOnlyIdeSnap.source, 'git-head', 'Mode-only Git change in session IDE diff must stay on git-head baseline');
+  assert.equal(modeOnlyIdeSnap.beforeBuf.toString('utf-8'), '#!/bin/sh\necho v2\n', 'Mode-only Git change must NOT leak old committed session text into IDE diff');
+  assert.equal(modeOnlyIdeSnap.afterBuf.toString('utf-8'), '#!/bin/sh\necho v2\n');
+
+  // 17z2b. D2 (20261210): Agent editing an existing `.gitignore`d config file must keep the session diff baseline
+  // consistent across full sidebar detail and external IDE snapshot (NOT treat the whole file as a Git new file).
+  const ignoredRepo = join(tempRoot, 'd2-ignored-session-repo');
+  initGitRepo(ignoredRepo);
+  writeFileSync(join(ignoredRepo, '.gitignore'), 'config.local\n', 'utf-8');
+  execFileSync('git', ['add', '.gitignore'], { cwd: ignoredRepo });
+  execFileSync('git', ['commit', '-m', 'ignore config.local'], { cwd: ignoredRepo, stdio: 'ignore' });
+  const ignoredConfig = join(ignoredRepo, 'config.local');
+  writeFileSync(ignoredConfig, 'host=127.0.0.1\nport=9090\ndebug=false\n', 'utf-8');
+  const ignoredConvId = '66666666-7777-8888-9999-000000000000';
+  const ignoredLogsDir = join(tempAppData, 'brain', ignoredConvId, '.system_generated', 'logs');
+  mkdirSync(ignoredLogsDir, { recursive: true });
+  writeFileSync(
+    join(ignoredLogsDir, 'transcript_full.jsonl'),
+    [
+      JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-10T10:00:00Z', content: 'Update local port' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-10T10:00:01Z',
+        tool_calls: [
+          {
+            id: 'call_ignored_edit',
+            name: 'edit_file',
+            args: { Path: canonicalizePath(ignoredConfig), Target: 'port=8080', Replacement: 'port=9090' },
+          },
+        ],
+      }),
+      JSON.stringify({ type: 'GENERIC', tool_call_id: 'call_ignored_edit', content: 'Successfully edited config.local' }),
+    ].join('\n') + '\n',
+    'utf-8',
+  );
+  invalidateTranscriptCache(ignoredConvId);
+  const ignoredDetail = await handleFileDiffRequest({
+    scope: 'session',
+    workspace: ignoredRepo,
+    path: 'config.local',
+    conversationId: ignoredConvId,
+    full: '1',
+  });
+  assert.equal(ignoredDetail.status, 200);
+  assert.equal(ignoredDetail.body.ok, true);
+  const ignoredLines = (ignoredDetail.body.hunks || []).flatMap((h) => h.lines);
+  assert.equal(ignoredLines.filter((l) => l.type === 'del').length, 1, 'Ignored config full detail must show 1 removed line, not full new file');
+  assert.equal(ignoredLines.filter((l) => l.type === 'add').length, 1, 'Ignored config full detail must show 1 added line, not all 3 lines');
+  assert.ok(ignoredLines.some((l) => l.type === 'del' && l.text.includes('port=8080')));
+  assert.ok(ignoredLines.some((l) => l.type === 'add' && l.text.includes('port=9090')));
+
+  const ignoredIdeSnap = await resolveScopedFileBeforeAfter({
+    workspace: ignoredRepo,
+    relPath: 'config.local',
+    scope: 'session',
+    conversationId: ignoredConvId,
+  });
+  assert.equal(ignoredIdeSnap.ok, true);
+  assert.equal(ignoredIdeSnap.beforeExisted, true, 'Ignored config IDE left side must NOT be empty');
+  assert.equal(ignoredIdeSnap.beforeBuf.toString('utf-8'), 'host=127.0.0.1\nport=8080\ndebug=false\n');
+  assert.equal(ignoredIdeSnap.afterBuf.toString('utf-8'), 'host=127.0.0.1\nport=9090\ndebug=false\n');
+
+  // D3 (20261210): Committed session history cards hide Git HEAD rewind action, while active/turn cards keep it
+  assert.equal(canRewindFileCard('session', { committedFallback: true }), false);
+  assert.equal(canRewindFileCard('session', { committedFallback: false }), true);
+  assert.equal(canRewindFileCard('git', { committedFallback: false }), true);
+  assert.equal(canRewindFileCard('turn', { committedFallback: true }), true);
 
   // 17z3. D09 (20261209): Deleted lines preserve original oldLine (-L<n>) for review comments while keeping anchor for jumps
   const delLine2 = resolveCommentLineMeta('app.ts', { type: 'del', oldLine: 2, newLine: null, anchorNewLine: 1 }, 1);
